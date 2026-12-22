@@ -1,108 +1,131 @@
-# Configuration reference
+# Configuration
+<!-- agent-hint
+covers: each table and field of config.toml, with its default
+source: sshfs_keeper/config.py, sshfs_keeper/mount.py, sshfs_keeper/sync.py, sshfs_keeper/notify.py
+generated: no
+verify: python3 -c 'import re,sys,tempfile,pathlib;from sshfs_keeper.config import AppConfig as A;t=open("docs/configuration.md").read();b=re.findall("```toml\n(.*?)```",t,re.S);d=pathlib.Path(tempfile.mkdtemp());fs=[d/f"{i}.toml" for i in range(len(b))];[f.write_text(x) for f,x in zip(fs,b)];sys.exit(not b or any(A.load(f).validate() for f in fs))'
+see: cli.md
+-->
 
-Config is read from the first existing path in this order (`AppConfig.load`, config.py:242):
+The daemon reads one TOML file. This page lists each field.
 
-1. `~/.config/sshfs-keeper/config.toml`
-2. `./config.toml`
+## Example
 
-Override at runtime with `sshfs-keeper -c /path/to/config.toml start`.
+```toml
+[daemon]
+check_interval = 30
 
-Config is written back atomically: written to a `.tmp` sibling, `os.fsync()`d, then `os.replace()`d. The previous file is kept as `.bak` (`AppConfig.save`, config.py:93).
+[api]
+host = "127.0.0.1"
+api_key = "replace-with-a-long-random-string"
 
-Validation (`AppConfig.validate` (config.py:197)) runs at startup; duplicate names, unknown tool values, and missing required fields are rejected.
+[notifications]
+webhook_url = "https://ntfy.sh/my-topic"
 
----
+[[mount]]
+name = "nas"
+remote = "user@nas.example:/media"
+local = "/mnt/nas"
+
+[[sync]]
+name = "backup"
+source = "/home/user/data/"
+target = "user@nas.example:/backup/"
+targets = ["user@second.example:/backup/"]
+interval = 3600
+```
+
+## File location
+
+1. The path that you give with `sshfs-keeper -c <path> start`.
+2. Else `~/.config/sshfs-keeper/config.toml`.
+3. Else `./config.toml`.
+
+With no file, the daemon starts with the defaults and no mounts. The dashboard and the API write the file.
+A write goes to a temporary file first, then replaces the old file, and keeps the old one as `config.bak`.
+The written file does not keep your comments. A value that holds a `"` character makes the written file invalid.
 
 ## [daemon]
 
-Defined in `DaemonConfig` (config.py:38).
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `check_interval` | int | `30` | Seconds between health-check rounds |
-| `remount_delay` | int | `5` | Seconds to wait before a remount attempt |
-| `max_retries` | int | `3` | Consecutive failures before exponential backoff activates |
-| `backoff_base` | int | `60` | Backoff interval = `backoff_base * 2^(retry_count - max_retries)` seconds |
-| `log_level` | str | `"INFO"` | Python log level: `DEBUG`, `INFO`, `WARNING`, `ERROR` |
-| `log_file` | str \| null | `null` | Path for a rotating log file (5 MB, 3 backups). Console handler always active |
-| `json_logs` | bool | `false` | Structured JSON log lines via `python-json-logger` |
-
----
+| Field | Default | Effect |
+| :--- | :--- | :--- |
+| `check_interval` | `30` | Seconds between two health checks. |
+| `remount_delay` | `5` | Seconds to wait before a remount. |
+| `max_retries` | `3` | Failures before the backoff starts. |
+| `backoff_base` | `60` | Backoff in seconds: `backoff_base * 2^(failures - max_retries)`. |
+| `log_level` | `"INFO"` | Python log level. |
+| `log_file` | none | A log file. It rotates at 5 MB and keeps 3 old files. |
+| `json_logs` | `false` | Write the logs as JSON lines. |
 
 ## [api]
 
-Defined in `ApiConfig` (config.py:48).
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `host` | str | `"0.0.0.0"` | Bind address for the uvicorn server |
-| `port` | int | `8765` | TCP port |
-| `api_key` | str \| null | `null` | When set, all write endpoints require `X-API-Key: <value>`. Read endpoints are unauthenticated |
-| `ssl_certfile` | str \| null | `null` | Path to TLS certificate (PEM). Both `ssl_certfile` and `ssl_keyfile` must be set to enable TLS |
-| `ssl_keyfile` | str \| null | `null` | Path to TLS private key (PEM) |
-
----
+| Field | Default | Effect |
+| :--- | :--- | :--- |
+| `host` | `"0.0.0.0"` | Listen address. |
+| `port` | `8765` | Listen port. |
+| `api_key` | none | Key for the write routes. See [Security](security.md). |
+| `ssl_certfile`, `ssl_keyfile` | none | TLS certificate and key. Set both. |
 
 ## [notifications]
 
-Defined in `NotificationsConfig` (config.py:57).
+| Field | Default | Effect |
+| :--- | :--- | :--- |
+| `webhook_url` | none | URL that gets a JSON `POST`. With no URL, the daemon sends nothing. |
+| `on_failure` | `true` | Send when a mount attempt fails. |
+| `on_recovery` | `true` | Send when a mount attempt succeeds. |
+| `on_backoff` | `false` | Send when the backoff starts or grows. |
 
-The webhook receives a JSON `POST` with body: `{"event": "failure"|"recovery"|"backoff", "mount": "<name>", "error": "<msg>"|null, "timestamp": "<ISO-8601>"}` (`send_webhook`, notify.py:16).
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `webhook_url` | str \| null | `null` | HTTP/HTTPS endpoint (Slack, Discord, ntfy.sh, any POST). Notifications are disabled when `null` |
-| `on_failure` | bool | `true` | Send when a mount fails to remount |
-| `on_recovery` | bool | `true` | Send when a mount returns to healthy |
-| `on_backoff` | bool | `false` | Send when exponential backoff activates |
-
----
+The body holds `event` (`failure`, `recovery` or `backoff`), `mount`, `error` and `timestamp`.
 
 ## [[mount]]
 
-Repeatable; defined in `MountConfig` (config.py:26). `name` must be unique across all `[[mount]]` entries.
+| Field | Default | Effect |
+| :--- | :--- | :--- |
+| `name` | required | Unique name. |
+| `remote` | required | `user@host:/path` or an rclone remote. |
+| `local` | required | Mount point. The daemon makes the directory. |
+| `mount_tool` | `"sshfs"` | `"sshfs"` or `"rclone"`. |
+| `options` | `cache=yes,compression=yes,ServerAliveInterval=15,ServerAliveCountMax=3,reconnect` | The `sshfs -o` string. rclone ignores it. |
+| `identity` | none | SSH private key file. |
+| `identity_passphrase` | none | Passphrase of the key, in plain text. sshfs mounts only: the daemon runs `ssh-add` before each attempt, so it needs a running ssh agent. |
+| `enabled` | `true` | With `false`, the daemon does not check the mount. |
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `name` | str | **required** | Unique identifier used in API paths and log messages |
-| `remote` | str | **required** | SSH-style `user@host:/path` or rclone remote `myremote:/path` |
-| `local` | str | **required** | Absolute local mount point. Created automatically if absent |
-| `mount_tool` | str | `"sshfs"` | `"sshfs"` or `"rclone"`. rclone auto-converts SSH remotes to `:sftp,host=…` format (`_ssh_remote_to_rclone`, mount.py:165) |
-| `options` | str | `"cache=yes,compression=yes,ServerAliveInterval=15,ServerAliveCountMax=3,reconnect"` | Passed verbatim as `-o <options>` to sshfs. Ignored by rclone (use `rclone config` instead) |
-| `identity` | str \| null | `null` | Path to SSH private key. Stored in `~/.config/sshfs-keeper/keys/` by convention |
-| `identity_passphrase` | str \| null | `null` | Passphrase for `identity`. Pre-loaded into ssh-agent via `ssh-add` before each mount attempt (`_add_key_to_agent`, mount.py:298). Stored plaintext; restrict config.toml to mode 600 |
-| `enabled` | bool | `true` | When `false`, monitor marks the mount `DISABLED` and skips all health checks and remounts |
+For sshfs, the daemon adds `StrictHostKeyChecking=accept-new` and `BatchMode=yes`.
 
-**sshfs** always adds `-o StrictHostKeyChecking=accept-new -o BatchMode=yes` (`_mount_sshfs`, mount.py:201).
-
-**rclone** always adds `--daemon --allow-other --vfs-cache-mode writes`. Requires `user_allow_other` in `/etc/fuse.conf` (`_mount_rclone`, mount.py:244).
-
----
+For rclone, the daemon runs `rclone mount --daemon --allow-other --vfs-cache-mode writes`.
+`--allow-other` needs `user_allow_other` in `/etc/fuse.conf`.
+The daemon changes `user@host:/path` to an rclone SFTP remote.
+An rclone remote can also use another backend, such as `:ftp,host=...:/path` or `myremote:path`.
 
 ## [[sync]]
 
-Repeatable; defined in `SyncConfig` (config.py:73). `name` must be unique across all `[[sync]]` entries.
+| Field | Default | Effect |
+| :--- | :--- | :--- |
+| `name` | required | Unique name. |
+| `source`, `target` | required | A local path or `user@host:/path`. |
+| `targets` | `[]` | More targets. The daemon syncs to each one in turn. |
+| `interval` | `3600` | Seconds between two runs. At least 1. |
+| `sync_tool` | `"rsync"` | `"rsync"`, `"lsyncd"` or `"rclone"`. |
+| `options` | `"-az --delete --stats"` | rsync arguments, split at spaces. lsyncd and rclone ignore them. |
+| `identity` | none | SSH private key file. |
+| `enabled` | `true` | With `false`, the job does not run. |
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `name` | str | **required** | Unique identifier |
-| `source` | str | **required** | Source path: local or `user@host:/path` |
-| `target` | str | **required** | Target path: local or `user@host:/path` |
-| `interval` | int | `3600` | Seconds between runs. Must be >= 1 |
-| `sync_tool` | str | `"rsync"` | `"rsync"`, `"lsyncd"`, or `"rclone"` |
-| `options` | str | `"-az --delete --stats"` | Passed verbatim to rsync. Ignored by lsyncd and rclone |
-| `identity` | str \| null | `null` | SSH key path; passed as `-e "ssh -i …"` (rsync), via Lua config (lsyncd), or `--sftp-key-file` (rclone) |
-| `enabled` | bool | `true` | When `false`, job is skipped |
+> **Warning.** The default rsync options hold `--delete`, and `rclone sync` also deletes.
+> Files in the target that are not in the source are removed.
 
-**rsync** exit codes 0 and 24 (vanished source files) are treated as success (`_SOFT_EXIT_CODES`, sync.py:19).
+rsync, lsyncd and rclone exit codes 0 and 24 count as success.
+The daemon stops the wait for one target after 1 hour.
+The daemon runs lsyncd one time for each interval, with `--oneshot`. It does not watch for file changes.
 
-**lsyncd** runs with `--oneshot` (one sync pass, then exit) and a temporary Lua config written to `tempfile.mkstemp` (`_build_lsyncd_cmd`, sync.py:78).
+## [[host]]
 
-**rclone** uses `rclone sync --stats-one-line --stats 0` (`_build_rclone_sync_cmd`, sync.py:137).
+A `[[host]]` table holds `name`, `hostname`, `user`, `port` (default 22) and `identity`.
+The dashboard and the API use it to build `user@hostname:path` strings.
+When the daemon loads a `remote`, `source` or `target` that names a host, it adds the host table itself.
 
-Sync jobs are staggered by 5 seconds at startup to avoid simultaneous first runs (`SyncManager.start`, sync.py:229).
-
-Backoff for sync failures mirrors mount backoff: after `max_retries` consecutive failures, next retry = `backoff_base * 2^(fail_count - max_retries)` seconds (`SyncManager._run_job`, sync.py:289).
+The file still needs `remote`, `source` and `target`. A mount with only `host_name` and `path` stops the start.
+A change to a `[[host]]` table in the file does not change those strings.
+Only the remote file browser uses `port`. Set other ports in your SSH configuration.
 
 ---
-[Home](index.md) · [API →](api.md)
+[← Prev](getting-started.md) · [Home](index.md) · [Next →](cli.md)

@@ -1,62 +1,83 @@
-![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
-![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)
-![Status: Beta](https://img.shields.io/badge/status-beta-yellow)
-
 # sshfs-keeper
+<!-- agent-hint
+covers: what sshfs-keeper does, how to install it, and a local quickstart
+source: sshfs_keeper/, pyproject.toml
+generated: no
+verify: python3 -c 'import re,sys,tempfile,pathlib;from sshfs_keeper.config import AppConfig as A;t=open("README.md").read();b=re.findall("```toml\n(.*?)```",t,re.S);d=pathlib.Path(tempfile.mkdtemp());fs=[d/f"{i}.toml" for i in range(len(b))];[f.write_text(x) for f,x in zip(fs,b)];sys.exit(not b or any(A.load(f).validate() for f in fs))'
+see: docs/index.md
+-->
 
-A daemon that monitors SSHFS (and rclone) mounts, automatically remounts them when they drop, and exposes a live web dashboard, REST API, Prometheus metrics, and webhook notifications. It also schedules directory-sync jobs via rsync, lsyncd, or rclone.
+sshfs-keeper is a daemon that watches SSHFS and rclone mounts and mounts them again when they drop.
+It also runs rsync, lsyncd or rclone sync jobs, and serves a web dashboard, an HTTP API and Prometheus metrics.
+It runs on Linux and macOS.
 
-## Features
-
-- Auto-remount on disconnect with exponential backoff
-- Stale-mount detection (FUSE device present but inaccessible): force-unmounts before remounting
-- autofs-aware: skips mounts managed by autofs
-- Passphrase-protected SSH keys: pre-loads via `ssh-add`
-- Mount backends: `sshfs` or `rclone` (per-mount, hot-switchable via API)
-- Sync jobs: rsync / lsyncd / rclone on configurable intervals (with multi-target support)
-- One-shot file transfers: copy/move files between hosts using rsync, rclone, or SCP
-- Live web dashboard (HTMX + SSE, no page reload required)
-- REST API with optional `X-API-Key` authentication and optional TLS
-- Prometheus metrics at `GET /metrics`
-- Webhook notifications (Slack, Discord, ntfy.sh, any HTTP POST endpoint)
-- Atomic config saves (`os.replace()` + `.bak`): survives SIGKILL mid-write
-- SIGHUP config reload: adds/removes mounts without restarting
-- `install-service`: generates systemd user unit, launchd plist, or NSSM batch script
+> **Warning.** By default the daemon listens on all interfaces (`0.0.0.0:8765`) with no API key.
+> Then any machine that reaches the port can change its configuration and make it run commands.
+> Set `host = "127.0.0.1"`, and read [Security](docs/security.md) before you open the port.
 
 ## Install
+
+The package is not on PyPI. Install it from a clone of this repository:
 
 ```bash
 uv tool install .
 ```
 
-Requires `sshfs` and/or `rclone` to be installed separately.
+Do not install with `--prerelease=allow`. That option selects a prerelease of `httpx`, and the command line client fails.
 
-## Minimal config
+Mounts need the `sshfs` or `rclone` program. Sync jobs need `rsync`, `lsyncd` or `rclone`.
 
-`~/.config/sshfs-keeper/config.toml`:
+## Quickstart
+
+This quickstart copies one local directory to another. It needs `rsync` and no server.
+
+1. Write `~/.config/sshfs-keeper/config.toml`:
 
 ```toml
-[[mount]]
-name   = "nas"
-remote = "user@host:/path"
-local  = "/mnt/nas"
+[api]
+host = "127.0.0.1"
+port = 8765
+
+[[sync]]
+name = "copy"
+source = "/tmp/demo/src/"
+target = "/tmp/demo/dst/"
+options = "-a --stats"
 ```
 
-## Start
+2. Make the directories and start the daemon:
 
 ```bash
-sshfs-keeper start            # daemon + web UI on http://0.0.0.0:8765
-sshfs-keeper install-service  # write systemd/launchd/NSSM service file
+mkdir -p /tmp/demo/src /tmp/demo/dst && echo hello > /tmp/demo/src/a.txt
+sshfs-keeper start
 ```
 
-## Web UI
+3. In a second terminal, after the first run of the job:
 
-_Web UI screenshot: open [http://localhost:8765](http://localhost:8765) after starting the daemon._
+```bash
+curl -s http://127.0.0.1:8765/health
+ls /tmp/demo/dst
+```
 
-## Docs
+```text
+{"ok":true}
+a.txt
+```
 
-- [docs/index.md](docs/index.md): overview, key classes, CLI reference, endpoint table
-- [docs/configuration.md](docs/configuration.md): full config.toml field reference
-- [docs/api.md](docs/api.md): REST API reference
-- [docs/architecture.md](docs/architecture.md): component overview and data flow
-- [FAQ.md](FAQ.md): common questions
+The dashboard is at <http://127.0.0.1:8765>. To add a mount, see [Getting started](docs/getting-started.md).
+
+## Documentation
+
+| Page | What you get there |
+| :--- | :--- |
+| [Index](docs/index.md) | The reading order. |
+| [Getting started](docs/getting-started.md) | The first mount and the service file. |
+| [Configuration](docs/configuration.md) | Each field of `config.toml`. |
+| [Command line](docs/cli.md) | Each subcommand. |
+| [HTTP API](docs/api.md) | Each route and which routes need the key. |
+| [Security](docs/security.md) | What is protected and what is not. |
+| [Architecture](docs/architecture.md) | How mounts, sync jobs and reload work. |
+
+## License
+
+The `pyproject.toml` file states Apache-2.0.
