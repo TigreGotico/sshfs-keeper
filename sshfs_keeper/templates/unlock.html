@@ -22,31 +22,41 @@
   <p id="unlock-error" role="alert"></p>
 </form>
 <script>
+  // Writing the dashboard twice into one window declares its constants twice, so only one attempt runs at a time.
+  let opening = false;
+
   // The key stays in this tab's session storage and goes to the daemon as a header.
   async function openDashboard(key) {
-    const r = await fetch('/', { headers: { 'X-API-Key': key } });
-    if (r.status === 401) { sessionStorage.removeItem('apiKey'); return false; }
-    const html = await r.text();
-    sessionStorage.setItem('apiKey', key);
-    document.open();
-    document.write(html);
-    document.close();
-    return true;
+    if (opening) return;
+    opening = true;
+    showError('');
+    try {
+      const r = await fetch('/', { headers: { 'X-API-Key': key } });
+      if (r.status === 401) {
+        sessionStorage.removeItem('apiKey');
+        showError('The daemon refused this key.');
+        opening = false;
+        return;
+      }
+      const html = await r.text();
+      sessionStorage.setItem('apiKey', key);
+      document.open();
+      document.write(html);
+      document.close();
+    } catch (err) {
+      showError('The daemon did not answer.');
+      opening = false;
+    }
   }
   function showError(msg) { document.getElementById('unlock-error').textContent = msg; }
 
-  document.getElementById('unlock-form').addEventListener('submit', async (e) => {
+  document.getElementById('unlock-form').addEventListener('submit', (e) => {
     e.preventDefault();
     // A header carries bytes, so send the UTF-8 bytes of the key.
-    const key = String.fromCharCode(...new TextEncoder().encode(document.getElementById('unlock-key').value));
-    try {
-      if (!await openDashboard(key)) showError('The daemon refused this key.');
-    } catch (err) {
-      showError('The daemon did not answer.');
-    }
+    openDashboard(String.fromCharCode(...new TextEncoder().encode(document.getElementById('unlock-key').value)));
   });
   const savedKey = sessionStorage.getItem('apiKey');
-  if (savedKey) openDashboard(savedKey).catch(() => showError('The daemon did not answer.'));
+  if (savedKey) openDashboard(savedKey);
 </script>
 </body>
 </html>
