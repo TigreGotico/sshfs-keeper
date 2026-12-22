@@ -1,6 +1,7 @@
 """FastAPI application — status dashboard and control endpoints."""
 
 import asyncio
+import html
 import json
 import os
 import shlex
@@ -8,6 +9,7 @@ import stat
 import time
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
+from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
@@ -291,13 +293,14 @@ async def sse_events(request: Request) -> StreamingResponse:
                     if event is None:
                         break
                     # Emit both the generic event name AND a per-mount event
-                    # so HTMX can target individual cards via sse:mount_update_{name}
+                    # so HTMX can target individual cards via sse:mount_update_{name},
+                    # with the name percent-encoded as the urlencode filter does
                     sse_event_name = event.get("event", "mount_update")
                     mount_name = event.get("mount", "")
                     data = json.dumps(event)
                     yield f"event: {sse_event_name}\ndata: {data}\n\n"
                     if mount_name:
-                        yield f"event: mount_update_{mount_name}\ndata: {data}\n\n"
+                        yield f"event: mount_update_{quote(mount_name)}\ndata: {data}\n\n"
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"  # SSE comment keeps connection alive
         finally:
@@ -976,7 +979,7 @@ async def api_sync_log(name: str, request: Request) -> Any:
     if request.headers.get("HX-Request"):
         lines = state.last_output
         content = "\n".join(lines) if lines else "(no output yet)"
-        return HTMLResponse(content)
+        return HTMLResponse(html.escape(content))
     return {"name": name, "lines": state.last_output}
 
 
@@ -1088,7 +1091,7 @@ async def api_transfer_log(tid: str, request: Request) -> Any:
         raise HTTPException(status_code=404, detail=f"Transfer '{tid}' not found")
     if request.headers.get("HX-Request"):
         content = "\n".join(lines) if lines else "(no output yet)"
-        return HTMLResponse(content)
+        return HTMLResponse(html.escape(content))
     return {"id": tid, "lines": lines}
 
 

@@ -7,16 +7,16 @@ import socket
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from sshfs_keeper.config import ApiConfig, is_loopback
 
 log = logging.getLogger(__name__)
 
 OPEN_PATHS = {"/", "/health", "/metrics", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}
-"""Paths that answer without the API key. ``/`` then returns the page that asks for it."""
+"""Paths that answer without the API key: probes, the API schema, and ``/``, which then asks for the key."""
 
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
@@ -93,6 +93,19 @@ def is_own_origin(origin: str, netloc: str, api: ApiConfig) -> bool:
     return bool(name) and (name, origin_port or default_port) == (host_name, host_port or default_port)
 
 
+def _without_framing(send: Send) -> Send:
+    """Wrap *send* so that each HTTP response tells browsers not to show it in a frame."""
+
+    async def wrapped(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            headers = MutableHeaders(scope=message)
+            headers["X-Frame-Options"] = "DENY"
+            headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+        await send(message)
+
+    return wrapped
+
+
 class AccessMiddleware:
     """Refuse requests for other hosts, from other web pages, or without the API key."""
 
@@ -105,9 +118,9 @@ class AccessMiddleware:
         if scope["type"] == "http" and api is not None:
             refusal = self._refusal(scope, api)
             if refusal is not None:
-                await refusal(scope, receive, send)
+                await refusal(scope, receive, _without_framing(send))
                 return
-        await self.app(scope, receive, send)
+        await self.app(scope, receive, _without_framing(send))
 
     @staticmethod
     def _refusal(scope: Scope, api: ApiConfig) -> Optional[JSONResponse]:

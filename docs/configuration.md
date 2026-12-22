@@ -37,7 +37,7 @@ Defined in `ApiConfig` (config.py:48).
 |-------|------|---------|-------------|
 | `host` | str | `"127.0.0.1"` | Bind address for the uvicorn server. Set `"0.0.0.0"` and an `api_key` to open the daemon to the network |
 | `port` | int | `8765` | TCP port |
-| `api_key` | str \| null | `null` | When set, every route except `/health` and `/metrics` requires `X-API-Key: <value>`. The dashboard asks for the key |
+| `api_key` | str \| null | `null` | When set, each route under `/api/` and `/fragments/` requires `X-API-Key: <value>`. The dashboard asks for the key. [Authentication](api.md#authentication) lists the open routes |
 | `allowed_hosts` | list[str] | `[]` | DNS names of a reverse proxy in front of the daemon |
 | `ssl_certfile` | str \| null | `null` | Path to TLS certificate (PEM). Both `ssl_certfile` and `ssl_keyfile` must be set to enable TLS |
 | `ssl_keyfile` | str \| null | `null` | Path to TLS private key (PEM) |

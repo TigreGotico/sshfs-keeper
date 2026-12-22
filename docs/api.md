@@ -4,13 +4,19 @@ Base URL: `http://<host>:<port>` (default `http://127.0.0.1:8765`).
 
 ## Authentication
 
-When `api.api_key` is configured, every route except `/health` and `/metrics` requires:
+When `api.api_key` is configured, each route under `/api/` and `/fragments/` requires:
 
 ```
 X-API-Key: <value>
 ```
 
 The dashboard at `/` asks for the key and keeps it in the session storage of the browser tab.
+These routes are open: `/health`, `/metrics`, `/docs`, `/docs/oauth2-redirect`, `/redoc` and `/openapi.json`.
+The last four describe the API and hold no configuration.
+
+> **Warning.** Access to the API equals command access as the user that runs the daemon.
+> The `options` fields pass flags to sshfs, rsync, scp and rclone, and an rclone remote can name a program to run.
+> Give the key only to people who may use that account.
 
 Missing or incorrect key returns HTTP 401.
 

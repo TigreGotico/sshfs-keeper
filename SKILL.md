@@ -22,7 +22,7 @@ BASE=http://localhost:8765
 AUTH="-H 'X-API-Key: YOUR_KEY'"
 ```
 
-When `api.api_key` is configured, every endpoint except `/health` and `/metrics` requires `X-API-Key`.
+When `api.api_key` is configured, each endpoint under `/api/` requires `X-API-Key`. `/health` and `/metrics` are open.
 
 ---
 

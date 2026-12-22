@@ -519,8 +519,8 @@
             <td style="padding:0.5rem;font-family:monospace;font-size:0.75rem">{{ h.user }}@{{ h.hostname }}{% if h.port != 22 %}:{{ h.port }}{% endif %}</td>
             <td style="padding:0.5rem;color:var(--dimmed);font-size:0.75rem">{{ h.identity.split('/')[-1] if h.identity else '(default)' }}</td>
             <td style="padding:0.5rem;text-align:right;white-space:nowrap">
-              <button class="btn btn-sm btn-muted" onclick="openHostModal('{{ h.name }}','{{ h.hostname }}','{{ h.user }}',{{ h.port }},'{{ h.identity or '' }}')">Edit</button>
-              <button class="btn btn-sm btn-danger" type="button" onclick="deleteHost('{{ h.name }}')">Delete</button>
+              <button class="btn btn-sm btn-muted" onclick="openHostModal({{ h.name | tojson | forceescape }},{{ h.hostname | tojson | forceescape }},{{ h.user | tojson | forceescape }},{{ h.port | tojson | forceescape }},{{ (h.identity or '') | tojson | forceescape }})">Edit</button>
+              <button class="btn btn-sm btn-danger" type="button" onclick="deleteHost({{ h.name | tojson | forceescape }})">Delete</button>
             </td>
           </tr>
           {% else %}
@@ -1179,13 +1179,15 @@
           const allowed = levels[filter] || [];
           lines = lines.filter(l => allowed.some(lv => l.includes(`[${lv}]`)));
         }
-        viewer.innerHTML = lines.map(l => {
-          let cls = '';
-          if (l.includes('[ERROR]')) cls = 'style="color:var(--danger-fg)"';
-          else if (l.includes('[WARNING]')) cls = 'style="color:var(--b-stale-fg)"';
-          else if (l.includes('[DEBUG]')) cls = 'style="color:var(--dimmed)"';
-          return `<div ${cls}>${l.replace(/</g,'&lt;')}</div>`;
-        }).join('') || '<div style="color:var(--dimmed)">No log entries yet.</div>';
+        const rows = lines.map(l => {
+          const row = document.createElement('div');
+          if (l.includes('[ERROR]')) row.style.color = 'var(--danger-fg)';
+          else if (l.includes('[WARNING]')) row.style.color = 'var(--b-stale-fg)';
+          else if (l.includes('[DEBUG]')) row.style.color = 'var(--dimmed)';
+          row.textContent = l;
+          return row;
+        });
+        viewer.replaceChildren(...(rows.length ? rows : ['No log entries yet.']));
         if (_logAutoScroll) viewer.scrollTop = viewer.scrollHeight;
       })
       .catch(() => {
@@ -1380,9 +1382,9 @@
   });
 </script>
 <!-- Without defer: a deferred extension can load too late when the unlock page writes this document. -->
-<script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js"></script>
-<script src="https://unpkg.com/htmx-ext-sse@2.2.2/sse.js"></script>
-<script src="https://unpkg.com/htmx-ext-json-enc@2.0.1/json-enc.js"></script>
+<script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js" integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/htmx-ext-sse@2.2.2/sse.js" integrity="sha384-fw+eTlCc7suMV/1w/7fr2/PmwElUIt5i82bi+qTiLXvjRXZ2/FkiTNA/w0MhXnGI" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/htmx-ext-json-enc@2.0.1/json-enc.js" integrity="sha384-fU2gwx20YcGXySGydrPaoJC4ea0NrbR57aVtU79A0lmU41xUEo5d1Z99US+p4ox2" crossorigin="anonymous"></script>
 <script>
   if (API_KEY) htmx.createEventSource = url => new KeyedEventSource(url);
 </script>

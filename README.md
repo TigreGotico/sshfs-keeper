@@ -29,7 +29,7 @@ A daemon that monitors SSHFS (and rclone) mounts, automatically remounts them wh
 uv tool install .
 ```
 
-Requires `sshfs` and/or `rclone` to be installed separately.
+Requires `sshfs` and/or `rclone` to be installed separately. Transfers with scp need an OpenSSH client that has `scp -s` (8.7 or later).
 
 ## Minimal config
 
