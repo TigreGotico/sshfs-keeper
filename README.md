@@ -45,7 +45,7 @@ local  = "/mnt/nas"
 ## Start
 
 ```bash
-sshfs-keeper start            # daemon + web UI on http://0.0.0.0:8765
+sshfs-keeper start            # daemon + web UI on http://127.0.0.1:8765
 sshfs-keeper install-service  # write systemd/launchd/NSSM service file
 ```
 

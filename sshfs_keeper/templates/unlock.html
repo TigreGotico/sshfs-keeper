@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>sshfs-keeper</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; display: flex; min-height: 100vh; align-items: center; justify-content: center; margin: 0; }
+    form { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 1.5rem; width: 20rem; }
+    label, input, button { display: block; width: 100%; box-sizing: border-box; }
+    input, button { margin-top: 0.75rem; padding: 0.5rem; border-radius: 4px; border: 1px solid #334155; font: inherit; }
+    input { background: #0f172a; color: inherit; }
+    button { background: #2563eb; color: #fff; cursor: pointer; }
+    p { color: #fca5a5; margin: 0.75rem 0 0; min-height: 1.2em; }
+  </style>
+</head>
+<body>
+<form id="unlock-form">
+  <label for="unlock-key">API key (<code>api_key</code> in <code>config.toml</code>)</label>
+  <input id="unlock-key" type="password" autocomplete="current-password" required autofocus>
+  <button type="submit">Open dashboard</button>
+  <p id="unlock-error" role="alert"></p>
+</form>
+<script>
+  // The key stays in this tab's session storage and goes to the daemon as a header.
+  async function openDashboard(key) {
+    const r = await fetch('/', { headers: { 'X-API-Key': key } });
+    if (r.status === 401) { sessionStorage.removeItem('apiKey'); return false; }
+    const html = await r.text();
+    sessionStorage.setItem('apiKey', key);
+    document.open();
+    document.write(html);
+    document.close();
+    return true;
+  }
+  function showError(msg) { document.getElementById('unlock-error').textContent = msg; }
+
+  document.getElementById('unlock-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    // A header carries bytes, so send the UTF-8 bytes of the key.
+    const key = String.fromCharCode(...new TextEncoder().encode(document.getElementById('unlock-key').value));
+    try {
+      if (!await openDashboard(key)) showError('The daemon refused this key.');
+    } catch (err) {
+      showError('The daemon did not answer.');
+    }
+  });
+  const savedKey = sessionStorage.getItem('apiKey');
+  if (savedKey) openDashboard(savedKey).catch(() => showError('The daemon did not answer.'));
+</script>
+</body>
+</html>

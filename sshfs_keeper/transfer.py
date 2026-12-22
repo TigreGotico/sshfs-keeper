@@ -10,6 +10,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
+from sshfs_keeper.args import check_operand, quote_rsh
+
 log = logging.getLogger(__name__)
 
 _MAX_HISTORY = 50
@@ -82,15 +84,16 @@ def _build_cmd(req: TransferRequest) -> list[str]:
         Argument list for :func:`asyncio.create_subprocess_exec`.
 
     Raises:
-        ValueError: When ``req.protocol`` is not recognised.
+        ValueError: When ``req.protocol`` is not recognised, or a path reads as an option.
     """
     extra = req.options.split() if req.options.strip() else []
+    operands = [check_operand(req.source), check_operand(req.dest)]
 
     if req.protocol == "local":
         cmd = ["rsync", "-az", "--partial", "--progress", "-v"]
         if req.move:
             cmd.append("--remove-source-files")
-        return cmd + extra + [req.source, req.dest]
+        return cmd + extra + operands
 
     if req.protocol == "rsync_ssh":
         cmd = ["rsync", "-az", "--partial", "--progress", "-v"]
@@ -98,22 +101,23 @@ def _build_cmd(req: TransferRequest) -> list[str]:
             cmd.append("--remove-source-files")
         ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
         if req.identity:
-            ssh += f" -i {req.identity}"
+            ssh += f" -i {quote_rsh(req.identity)}"
         cmd += ["-e", ssh]
-        return cmd + extra + [req.source, req.dest]
+        return cmd + extra + operands
 
     if req.protocol == "scp":
-        cmd = ["scp", "-r"]
+        # -s selects the SFTP protocol, where no remote shell reads the path.
+        cmd = ["scp", "-r", "-s", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
         if req.identity:
             cmd += ["-i", req.identity]
-        return cmd + extra + [req.source, req.dest]
+        return cmd + extra + operands
 
     if req.protocol == "rclone":
         verb = "move" if req.move else "copy"
         cmd = ["rclone", verb, "--progress", "--stats-one-line"]
         if req.identity:
             cmd += ["--sftp-key-file", req.identity]
-        return cmd + extra + [req.source, req.dest]
+        return cmd + extra + operands
 
     raise ValueError(f"Unknown transfer protocol: {req.protocol!r}")
 

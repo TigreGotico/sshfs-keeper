@@ -81,7 +81,7 @@ log_level      = "INFO"
 log_file       = ""       # optional rotating file (5 MB x 3 backups)
 json_logs      = false    # structured JSON log lines
 [api]
-host           = "0.0.0.0"
+host           = "127.0.0.1"
 port           = 8765
 api_key        = ""       # optional X-API-Key header
 ssl_certfile   = ""       # optional TLS certificate path

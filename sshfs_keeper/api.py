@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shlex
 import stat
 import time
 from pathlib import Path
@@ -14,6 +15,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, field_validator
 
 from sshfs_keeper import metrics as _metrics_module
+from sshfs_keeper.access import AccessMiddleware, has_valid_key
 from sshfs_keeper.config import AppConfig, CONFIG_DIR, HostConfig, MountConfig, SyncConfig, KEYS_DIR
 from sshfs_keeper.monitor import Monitor, MountState
 from sshfs_keeper.sync import SyncManager, SyncState
@@ -45,6 +47,12 @@ _config: Optional[AppConfig] = None
 _sync_manager: Optional[SyncManager] = None
 _transfer_manager: Optional[TransferManager] = None
 _sse_queues: list[asyncio.Queue[Optional[dict[str, Any]]]] = []
+
+
+app.add_middleware(AccessMiddleware, get_api_config=lambda: _config.api if _config else None)
+
+BROWSE_TIMEOUT = 30
+"""Seconds that a remote directory listing may take."""
 
 
 def setup(
@@ -120,13 +128,6 @@ def _get_config() -> AppConfig:
     if _config is None:
         raise RuntimeError("Config not initialised")
     return _config
-
-
-def _check_api_key(request: Request) -> None:
-    if _config and _config.api.api_key:
-        key = request.headers.get("X-API-Key", "")
-        if key != _config.api.api_key:
-            raise HTTPException(status_code=401, detail="Unauthorized")
 
 
 def _resolve_remote(host_name: str, path: str) -> tuple[str, Optional[str]]:
@@ -235,6 +236,8 @@ class TransferPayload(BaseModel):
 async def dashboard(request: Request) -> HTMLResponse:
     monitor = _get_monitor()
     cfg = _get_config()
+    if not has_valid_key(request.headers, cfg.api):
+        return templates.TemplateResponse(request, "unlock.html", status_code=401)
     keys = _list_keys()
     sm = _sync_manager
     return templates.TemplateResponse(
@@ -415,8 +418,7 @@ async def fragment_keys(request: Request) -> HTMLResponse:
 # ------------------------------------------------------------------
 
 @app.post("/api/mounts")
-async def api_add_mount(payload: MountPayload, request: Request) -> dict:  # type: ignore[type-arg]
-    _check_api_key(request)
+async def api_add_mount(payload: MountPayload) -> dict:  # type: ignore[type-arg]
     monitor = _get_monitor()
     cfg = _get_config()
 
@@ -452,8 +454,7 @@ async def api_add_mount(payload: MountPayload, request: Request) -> dict:  # typ
 
 
 @app.put("/api/mounts/{name}")
-async def api_update_mount(name: str, payload: MountPayload, request: Request) -> dict:  # type: ignore[type-arg]
-    _check_api_key(request)
+async def api_update_mount(name: str, payload: MountPayload) -> dict:  # type: ignore[type-arg]
     monitor = _get_monitor()
     cfg = _get_config()
 
@@ -499,9 +500,8 @@ async def api_update_mount(name: str, payload: MountPayload, request: Request) -
 
 
 @app.delete("/api/mounts/{name}")
-async def api_delete_mount(name: str, request: Request) -> JSONResponse:
+async def api_delete_mount(name: str) -> JSONResponse:
     """Delete a mount config and return HX-Trigger toast header."""
-    _check_api_key(request)
     monitor = _get_monitor()
     cfg = _get_config()
 
@@ -515,9 +515,8 @@ async def api_delete_mount(name: str, request: Request) -> JSONResponse:
 
 
 @app.post("/api/mounts/{name}/remount")
-async def api_remount(name: str, request: Request) -> JSONResponse:
+async def api_remount(name: str) -> JSONResponse:
     """Trigger a manual remount and return HX-Trigger toast header."""
-    _check_api_key(request)
     monitor = _get_monitor()
     if name not in monitor.states:
         raise HTTPException(status_code=404, detail=f"Mount '{name}' not found")
@@ -527,9 +526,8 @@ async def api_remount(name: str, request: Request) -> JSONResponse:
 
 
 @app.post("/api/mounts/{name}/unmount")
-async def api_unmount(name: str, request: Request) -> dict:  # type: ignore[type-arg]
+async def api_unmount(name: str) -> dict:  # type: ignore[type-arg]
     """Force-unmount a named SSHFS mount."""
-    _check_api_key(request)
     monitor = _get_monitor()
     state = monitor.states.get(name)
     if state is None:
@@ -540,8 +538,7 @@ async def api_unmount(name: str, request: Request) -> dict:  # type: ignore[type
 
 
 @app.post("/api/mounts/{name}/enable")
-async def api_enable(name: str, request: Request) -> dict:  # type: ignore[type-arg]
-    _check_api_key(request)
+async def api_enable(name: str) -> dict:  # type: ignore[type-arg]
     monitor = _get_monitor()
     state = monitor.states.get(name)
     if state is None:
@@ -552,8 +549,7 @@ async def api_enable(name: str, request: Request) -> dict:  # type: ignore[type-
 
 
 @app.post("/api/mounts/{name}/disable")
-async def api_disable(name: str, request: Request) -> dict:  # type: ignore[type-arg]
-    _check_api_key(request)
+async def api_disable(name: str) -> dict:  # type: ignore[type-arg]
     monitor = _get_monitor()
     state = monitor.states.get(name)
     if state is None:
@@ -564,7 +560,7 @@ async def api_disable(name: str, request: Request) -> dict:  # type: ignore[type
 
 
 @app.patch("/api/mounts/{name}/backend")
-async def api_switch_backend(name: str, request: Request) -> JSONResponse:
+async def api_switch_backend(name: str) -> JSONResponse:
     """Cycle the mount backend between sshfs and rclone.
 
     Each call toggles: sshfs → rclone → sshfs.
@@ -572,7 +568,6 @@ async def api_switch_backend(name: str, request: Request) -> JSONResponse:
     Args:
         name: Mount name.
     """
-    _check_api_key(request)
     monitor = _get_monitor()
     state = monitor.states.get(name)
     if state is None:
@@ -591,9 +586,8 @@ async def api_switch_backend(name: str, request: Request) -> JSONResponse:
 # ------------------------------------------------------------------
 
 @app.put("/api/settings")
-async def api_update_settings(payload: DaemonSettingsPayload, request: Request) -> JSONResponse:
+async def api_update_settings(payload: DaemonSettingsPayload) -> JSONResponse:
     """Update daemon settings and return HX-Trigger toast header."""
-    _check_api_key(request)
     cfg = _get_config()
     if payload.check_interval is not None:
         cfg.daemon.check_interval = payload.check_interval
@@ -625,9 +619,8 @@ async def api_get_notifications() -> dict:  # type: ignore[type-arg]
 
 
 @app.put("/api/notifications")
-async def api_update_notifications(payload: NotificationsPayload, request: Request) -> JSONResponse:
+async def api_update_notifications(payload: NotificationsPayload) -> JSONResponse:
     """Update notification settings and return HX-Trigger toast header."""
-    _check_api_key(request)
     cfg = _get_config()
     cfg.notifications.webhook_url = payload.webhook_url or None
     cfg.notifications.on_failure = payload.on_failure
@@ -653,8 +646,7 @@ async def api_list_keys() -> dict:  # type: ignore[type-arg]
 
 
 @app.post("/api/keys")
-async def api_upload_key(request: Request, file: UploadFile = File(...)) -> dict:  # type: ignore[type-arg]
-    _check_api_key(request)
+async def api_upload_key(file: UploadFile = File(...)) -> dict:  # type: ignore[type-arg]
 
     name = Path(file.filename or "uploaded_key").name  # strip any path component
     if not name or "/" in name or name.startswith("."):
@@ -677,9 +669,8 @@ async def api_upload_key(request: Request, file: UploadFile = File(...)) -> dict
 
 
 @app.delete("/api/keys/{name}")
-async def api_delete_key(name: str, request: Request) -> JSONResponse:
+async def api_delete_key(name: str) -> JSONResponse:
     """Delete an SSH key and return HX-Trigger toast header."""
-    _check_api_key(request)
     name = Path(name).name  # strip path traversal
     dest = KEYS_DIR / name
     if not dest.exists():
@@ -706,9 +697,8 @@ async def api_list_hosts() -> dict:  # type: ignore[type-arg]
 
 
 @app.post("/api/hosts")
-async def api_add_host(payload: HostPayload, request: Request) -> dict:  # type: ignore[type-arg]
+async def api_add_host(payload: HostPayload) -> dict:  # type: ignore[type-arg]
     """Create a new host configuration."""
-    _check_api_key(request)
     config = _get_config()
 
     # Check for duplicate name
@@ -728,13 +718,12 @@ async def api_add_host(payload: HostPayload, request: Request) -> dict:  # type:
 
 
 @app.put("/api/hosts/{name}")
-async def api_update_host(name: str, payload: HostPayload, request: Request) -> dict:  # type: ignore[type-arg]
+async def api_update_host(name: str, payload: HostPayload) -> dict:  # type: ignore[type-arg]
     """Update a host configuration.
 
     If ``payload.name`` differs from the URL *name*, the host is renamed and
     all mount/sync references to the old name are updated automatically.
     """
-    _check_api_key(request)
     config = _get_config()
 
     host = next((h for h in config.hosts if h.name == name), None)
@@ -766,9 +755,8 @@ async def api_update_host(name: str, payload: HostPayload, request: Request) -> 
 
 
 @app.delete("/api/hosts/{name}")
-async def api_delete_host(name: str, request: Request) -> JSONResponse:
+async def api_delete_host(name: str) -> JSONResponse:
     """Delete a host configuration."""
-    _check_api_key(request)
     config = _get_config()
 
     # Check if any mount or sync references this host
@@ -792,18 +780,23 @@ async def api_browse_remote(name: str, path: str = "/") -> dict:  # type: ignore
     if host is None:
         raise HTTPException(status_code=404, detail=f"Host '{name}' not found")
 
-    # Build SSH command: ssh -i key -p port user@hostname ls -1p path
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"]
     if host.port != 22:
         cmd.extend(["-p", str(host.port)])
     if host.identity:
         cmd.extend(["-i", host.identity])
-    cmd.append(f"{host.user}@{host.hostname}")
-    cmd.extend(["ls", "-1p", "--color=never", path])
+    # ssh joins its arguments into one line for the remote shell, so the path needs shell quotes.
+    cmd.extend(["--", f"{host.user}@{host.hostname}", f"ls -1p --color=never -- {shlex.quote(path or '.')}"])
 
     try:
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, stderr = await proc.communicate()
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=BROWSE_TIMEOUT)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail=f"'{name}' did not answer within {BROWSE_TIMEOUT} s")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to list remote directory: {e}")
 
@@ -813,7 +806,7 @@ async def api_browse_remote(name: str, path: str = "/") -> dict:  # type: ignore
 
     # Parse output: lines ending with / are directories, others are files
     entries = []
-    for line in stdout.decode("utf-8", errors="ignore").strip().split("\n"):
+    for line in stdout.decode("utf-8", errors="ignore").split("\n"):
         if not line:
             continue
         if line.endswith("/"):
@@ -853,8 +846,7 @@ async def api_list_syncs() -> dict:  # type: ignore[type-arg]
 
 
 @app.post("/api/syncs")
-async def api_add_sync(payload: SyncPayload, request: Request) -> dict:  # type: ignore[type-arg]
-    _check_api_key(request)
+async def api_add_sync(payload: SyncPayload) -> dict:  # type: ignore[type-arg]
     sm = _get_sync_manager()
     cfg = _get_config()
     if payload.name in sm.states:
@@ -893,8 +885,7 @@ async def api_add_sync(payload: SyncPayload, request: Request) -> dict:  # type:
 
 
 @app.put("/api/syncs/{name}")
-async def api_update_sync(name: str, payload: SyncPayload, request: Request) -> dict:  # type: ignore[type-arg]
-    _check_api_key(request)
+async def api_update_sync(name: str, payload: SyncPayload) -> dict:  # type: ignore[type-arg]
     sm = _get_sync_manager()
     cfg = _get_config()
     state = sm.states.get(name)
@@ -946,9 +937,8 @@ async def api_update_sync(name: str, payload: SyncPayload, request: Request) -> 
 
 
 @app.delete("/api/syncs/{name}")
-async def api_delete_sync(name: str, request: Request) -> JSONResponse:
+async def api_delete_sync(name: str) -> JSONResponse:
     """Delete a sync job config and return HX-Trigger toast header."""
-    _check_api_key(request)
     sm = _get_sync_manager()
     cfg = _get_config()
     if name not in sm.states:
@@ -960,9 +950,8 @@ async def api_delete_sync(name: str, request: Request) -> JSONResponse:
 
 
 @app.post("/api/syncs/{name}/trigger")
-async def api_trigger_sync(name: str, request: Request) -> JSONResponse:
+async def api_trigger_sync(name: str) -> JSONResponse:
     """Trigger a sync job immediately and return HX-Trigger toast header."""
-    _check_api_key(request)
     ok = await _get_sync_manager().trigger(name)
     if not ok:
         raise HTTPException(status_code=404, detail=f"Sync '{name}' not found")
@@ -992,8 +981,7 @@ async def api_sync_log(name: str, request: Request) -> Any:
 
 
 @app.post("/api/syncs/{name}/enable")
-async def api_enable_sync(name: str, request: Request) -> dict:  # type: ignore[type-arg]
-    _check_api_key(request)
+async def api_enable_sync(name: str) -> dict:  # type: ignore[type-arg]
     sm = _get_sync_manager()
     state = sm.states.get(name)
     if state is None:
@@ -1004,8 +992,7 @@ async def api_enable_sync(name: str, request: Request) -> dict:  # type: ignore[
 
 
 @app.post("/api/syncs/{name}/disable")
-async def api_disable_sync(name: str, request: Request) -> dict:  # type: ignore[type-arg]
-    _check_api_key(request)
+async def api_disable_sync(name: str) -> dict:  # type: ignore[type-arg]
     sm = _get_sync_manager()
     state = sm.states.get(name)
     if state is None:
@@ -1038,7 +1025,7 @@ async def api_list_transfers() -> dict:  # type: ignore[type-arg]
 
 
 @app.post("/api/transfers")
-async def api_start_transfer(payload: TransferPayload, request: Request) -> JSONResponse:
+async def api_start_transfer(payload: TransferPayload) -> JSONResponse:
     """Start a one-shot file transfer.
 
     Args:
@@ -1047,7 +1034,6 @@ async def api_start_transfer(payload: TransferPayload, request: Request) -> JSON
     Returns:
         JSON with ``id`` of the new transfer and an ``HX-Trigger`` toast header.
     """
-    _check_api_key(request)
     tm = _get_transfer_manager()
     valid = {"rsync_ssh", "scp", "rclone", "local"}
     if payload.protocol not in valid:
@@ -1107,13 +1093,12 @@ async def api_transfer_log(tid: str, request: Request) -> Any:
 
 
 @app.delete("/api/transfers/{tid}")
-async def api_cancel_transfer(tid: str, request: Request) -> JSONResponse:
+async def api_cancel_transfer(tid: str) -> JSONResponse:
     """Cancel a running transfer.
 
     Args:
         tid: Transfer ID.
     """
-    _check_api_key(request)
     tm = _get_transfer_manager()
     ok = await tm.cancel(tid)
     if not ok:
@@ -1122,13 +1107,12 @@ async def api_cancel_transfer(tid: str, request: Request) -> JSONResponse:
 
 
 @app.post("/api/transfers/{tid}/resume")
-async def api_resume_transfer(tid: str, request: Request) -> JSONResponse:
+async def api_resume_transfer(tid: str) -> JSONResponse:
     """Resume an interrupted transfer.
 
     Args:
         tid: Transfer ID.
     """
-    _check_api_key(request)
     tm = _get_transfer_manager()
     ok = await tm.resume(tid)
     if not ok:

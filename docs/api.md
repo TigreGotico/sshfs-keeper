@@ -1,18 +1,23 @@
 # REST API reference
 
-Base URL: `http://<host>:<port>` (default `http://0.0.0.0:8765`).
+Base URL: `http://<host>:<port>` (default `http://127.0.0.1:8765`).
 
 ## Authentication
 
-When `api.api_key` is configured, all **write** endpoints (`POST`, `PUT`, `DELETE`, `PATCH`) require:
+When `api.api_key` is configured, every route except `/health` and `/metrics` requires:
 
 ```
 X-API-Key: <value>
 ```
 
-Read endpoints (`GET`) are unauthenticated (`_check_api_key`, api.py:111).
+The dashboard at `/` asks for the key and keeps it in the session storage of the browser tab.
 
 Missing or incorrect key returns HTTP 401.
+
+A request that changes state and has an `Origin` header must come from the dashboard itself.
+Without an API key, the `Host` header must be an IP address, `localhost`, or a name in `api.allowed_hosts`.
+When the daemon listens on the network, names without a dot, private suffixes such as `.local`, and the name of the machine also work.
+Other values return HTTP 403.
 
 ---
 

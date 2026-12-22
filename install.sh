@@ -24,7 +24,7 @@ echo "Installed sshfs-keeper to ~/.local/bin/sshfs-keeper"
 # Config
 mkdir -p "$CONFIG_DIR"
 if [[ ! -f "$CONFIG_DIR/config.toml" ]]; then
-    cp "$SCRIPT_DIR/config.example.toml" "$CONFIG_DIR/config.toml"
+    install -m 600 "$SCRIPT_DIR/config.example.toml" "$CONFIG_DIR/config.toml"
     echo "Example config written to $CONFIG_DIR/config.toml — edit before starting"
 fi
 

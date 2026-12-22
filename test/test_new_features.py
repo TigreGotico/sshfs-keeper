@@ -62,7 +62,7 @@ def monitor() -> Monitor:
 
 @pytest.fixture
 def client(monitor: Monitor) -> AsyncClient:
-    return AsyncClient(transport=ASGITransport(app=api_module.app), base_url="http://test")
+    return AsyncClient(transport=ASGITransport(app=api_module.app), base_url="http://localhost")
 
 
 # ------------------------------------------------------------------

@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Optional
 
+from sshfs_keeper.args import check_operand, quote_fuse_option, quote_rclone
 from sshfs_keeper.config import MountConfig
 
 log = logging.getLogger(__name__)
@@ -183,8 +184,8 @@ def _ssh_remote_to_rclone(remote: str) -> str:
     if not m:
         return remote
     user, host, path = m.group(1), m.group(2), m.group(3)
-    user_part = f",user={user}" if user else ""
-    return f":sftp,host={host}{user_part}:{path}"
+    user_part = f",user={quote_rclone(user)}" if user else ""
+    return f":sftp,host={quote_rclone(host)}{user_part}:{path}"
 
 
 async def mount(cfg: MountConfig) -> tuple[bool, Optional[str]]:
@@ -193,6 +194,12 @@ async def mount(cfg: MountConfig) -> tuple[bool, Optional[str]]:
     Returns:
         ``(True, None)`` on success, ``(False, error_message)`` on failure.
     """
+    try:
+        check_operand(cfg.remote)
+        check_operand(cfg.local)
+    except ValueError as exc:
+        log.warning("[%s] %s", cfg.name, exc)
+        return False, str(exc)
     if cfg.mount_tool == "rclone":
         return await _mount_rclone(cfg)
     return await _mount_sshfs(cfg)
@@ -209,7 +216,7 @@ async def _mount_sshfs(cfg: MountConfig) -> tuple[bool, Optional[str]]:
         cmd += ["-o", cfg.options]
 
     if cfg.identity:
-        cmd += ["-o", f"IdentityFile={cfg.identity}"]
+        cmd += ["-o", f"IdentityFile={quote_fuse_option(cfg.identity)}"]
 
     cmd += ["-o", "StrictHostKeyChecking=accept-new", "-o", "BatchMode=yes"]
 
@@ -305,7 +312,7 @@ async def _add_key_to_agent(identity: str, passphrase: str, mount_name: str) -> 
     """
     try:
         proc = await asyncio.create_subprocess_exec(
-            "ssh-add", identity,
+            "ssh-add", "--", identity,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

@@ -63,6 +63,7 @@ port = 8765
 # identity = "$HOME/.config/sshfs-keeper/keys/id_ed25519"
 # enabled = true
 TOML
+    chmod 600 "$CONFIG_DIR/config.toml"
     echo "Config written to $CONFIG_DIR/config.toml — edit before starting"
 fi
 
