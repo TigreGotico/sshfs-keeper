@@ -1,14 +1,22 @@
 """Tests for sshfs_keeper/main.py CLI helpers."""
 
 import argparse
+import contextlib
+import json
 import logging
 import os
 import signal
+import socket
+import subprocess
 import sys
+import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 from sshfs_keeper.config import AppConfig, DaemonConfig, MountConfig
@@ -264,3 +272,118 @@ def test_cmd_unmount_posts_unmount(capsys: pytest.CaptureFixture) -> None:
 
     out = capsys.readouterr().out
     assert "True" in out or "success" in out
+
+
+# ------------------------------------------------------------------
+# Shutdown of the real daemon
+# ------------------------------------------------------------------
+
+TRANSFER = {"protocol": "local", "source": "/s", "dest": "/d"}
+
+# Holds the request that starts a transfer until the daemon has stopped its transfers once.
+LATE_TRANSFER = """
+import asyncio, pathlib
+from sshfs_keeper.transfer import TransferManager
+start, stop, stopped = TransferManager.start, TransferManager.stop, asyncio.Event()
+
+async def late_start(self, request):
+    pathlib.Path({marker!r}).touch()
+    await stopped.wait()
+    return await start(self, request)
+
+async def first_stop(self):
+    await stop(self)
+    stopped.set()
+
+TransferManager.start, TransferManager.stop = late_start, first_stop
+"""
+
+
+def _wait_until(condition: Callable[[], bool]) -> None:
+    end = time.monotonic() + 30
+    while not condition():
+        assert time.monotonic() < end, "time limit"
+        time.sleep(0.05)
+
+
+@contextlib.contextmanager
+def _daemon(tmp_path: Path, setup: str = "") -> Iterator[tuple[subprocess.Popen[bytes], httpx.Client]]:
+    """Run the daemon with its own home, a free port and an rsync that runs until SIGTERM."""
+    rsync = tmp_path / "bin" / "rsync"
+    rsync.parent.mkdir()
+    rsync.write_text(f'#!/bin/sh\ntrap "exit 20" TERM\necho $$ > "{tmp_path}/pid"\nwhile :; do sleep 0.1; done\n')
+    rsync.chmod(0o755)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    config = tmp_path / "config.toml"
+    config.write_text(f'[api]\nhost = "127.0.0.1"\nport = {port}\n')
+    env = {**os.environ, "HOME": str(tmp_path), "PATH": f"{rsync.parent}:{os.environ['PATH']}"}
+    daemon = subprocess.Popen(
+        [sys.executable, "-c", f"{setup}\nfrom sshfs_keeper.main import main\nmain()", "-c", str(config), "start"],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+
+    def answers() -> bool:
+        try:
+            client.get("/health")
+            return True
+        except httpx.ConnectError:
+            return False
+
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30) as client:
+            _wait_until(answers)
+            yield daemon, client
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(daemon.pid, signal.SIGKILL)
+        daemon.wait()
+
+
+def _group_is_alive(pid: int) -> bool:
+    try:
+        os.killpg(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def _assert_interrupted(tmp_path: Path, daemon: subprocess.Popen[bytes]) -> None:
+    """Check the saved state, and that no process of the ended daemon is left."""
+    end = time.monotonic() + 5  # the last "sleep 0.1" of the fake rsync can outlive it
+    while (alive := _group_is_alive(daemon.pid)) and time.monotonic() < end:
+        time.sleep(0.05)
+    records = json.loads((tmp_path / ".config" / "sshfs-keeper" / "transfers.json").read_text())
+    assert ([r["status"] for r in records], alive) == (["interrupted"], False)
+
+
+@pytest.mark.parametrize("whole_group", [False, True], ids=["daemon-only", "daemon-and-rsync"])
+def test_shutdown_with_an_open_event_stream_interrupts_transfers(tmp_path: Path, whole_group: bool) -> None:
+    """An open dashboard holds /api/events. systemd signals the whole group and kills it after 15 seconds."""
+    pid = tmp_path / "pid"
+    with _daemon(tmp_path) as (daemon, client), client.stream("GET", "/api/events") as events:
+        assert events.status_code == 200
+        assert client.post("/api/transfers", json=TRANSFER).status_code == 200
+        _wait_until(lambda: pid.exists() and pid.read_text() != "")
+        if whole_group:
+            os.killpg(daemon.pid, signal.SIGTERM)
+        else:
+            daemon.terminate()
+        assert daemon.wait(timeout=15) == 0
+        _assert_interrupted(tmp_path, daemon)
+
+
+def test_shutdown_interrupts_a_transfer_that_a_late_request_starts(tmp_path: Path) -> None:
+    """The server still answers requests while the daemon stops its transfers."""
+    marker = tmp_path / "request"
+    with (
+        _daemon(tmp_path, LATE_TRANSFER.format(marker=str(marker))) as (daemon, client),
+        ThreadPoolExecutor(1) as pool,
+    ):
+        response = pool.submit(client.post, "/api/transfers", json=TRANSFER)
+        _wait_until(marker.exists)
+        daemon.terminate()
+        assert response.result(timeout=30).status_code == 200
+        assert daemon.wait(timeout=15) == 0
+        _assert_interrupted(tmp_path, daemon)
