@@ -3,7 +3,7 @@
 covers: each table and field of config.toml, with its default
 source: sshfs_keeper/config.py, sshfs_keeper/mount.py, sshfs_keeper/sync.py, sshfs_keeper/notify.py
 generated: no
-verify: HOME=$(mktemp -d) python3 -W ignore -c 'import re,sys,tempfile,pathlib;from sshfs_keeper import config as C;t=open("docs/configuration.md").read().split("--"+">",1)[1];b=re.findall("```toml\n(.*?)```",t,re.S);d=pathlib.Path(tempfile.mkdtemp());fs=[d/f"{i}.toml" for i in range(len(b))];[f.write_text(x) for f,x in zip(fs,b)];M={"[daemon]":C.DaemonConfig,"[api]":C.ApiConfig,"[notifications]":C.NotificationsConfig,"[[mount]]":C.MountConfig,"[[sync]]":C.SyncConfig};N={"required":C.field().default,"none":None,"true":True,"false":False,"`[]`":C.field().default};V=lambda s:N[s.strip("`") if s!="`[]`" else s] if (s.strip("`") in N or s in N) else int(s.strip("`")) if s.strip("`").isdigit() else s.strip("`").strip(chr(34));S={h:re.findall("^\| (`.*?`) \| (.*?) \|",t.split("## "+h+"\n")[1].split("\n## ")[0],re.M) for h in M};R=[(M[h].__dataclass_fields__[n],v) for h in M for k,v in S[h] for n in re.findall("`(\w+)`",k)];bad=not b or any(C.AppConfig.load(f).validate() for f in fs);import json,asyncio,functools,logging,httpx;from sshfs_keeper import notify,mount,overlap as O,sync;logging.disable(50);J=[];httpx.AsyncClient=functools.partial(httpx.AsyncClient,transport=httpx.MockTransport(lambda r:(J.append(json.loads(r.content)),httpx.Response(200))[1]));asyncio.run(notify.send_webhook("http://x.example","failure","nas",f"sshfs timed out after {mount.MOUNT_TIMEOUT}s"));w=json.loads(re.findall("```json\n(.*?)```",t,re.S)[0]);bw=list(w)!=list(J[0]) or any(w[k]!=J[0][k] for k in ("event","mount","error"));X=re.findall("^\\| `(.*?)` \\| `(.*?)` \\| [*]*(yes|no)[*]* \\|$",t,re.M);bo=len(X)!=5 or any(O.overlap([O.location(a)],[O.location(b)])!=(y=="yes") for a,b,y in X);bl="`"+" ".join(sync._build_lsyncd_cmd(C.SyncConfig("x","/a","/b"))[0][:-1])+"`" not in t;p=d/"r"/"config.toml";p.parent.mkdir();bak=p.with_suffix(".bak");bak.write_text(b[0]);r=C.AppConfig.load(p);br=[m.enabled for m in r.mounts]!=[True] or [s.enabled for s in r.syncs]!=[False];p.write_text("[daemon]\n");br=br or C.AppConfig.load(p).mounts!=[];L=C.AppConfig.load(fs[0]);L.mounts=[];L.save();g1=bool(C.AppConfig.load(fs[0]).mounts);L.save(last_mount_deleted=True);g2=bool(C.AppConfig.load(fs[0]).mounts);Z=[bw,bo,bl,br,not g1,g2,bad or len(R)<30 or any(f.default!=V(v) for f,v in R) or {n for k,v in S["[api]"] for n in re.findall("`(\w+)`",k)}!=set(C.ApiConfig.__dataclass_fields__)];sys.exit(repr(Z) if any(Z) else 0)'
+verify: HOME=$(mktemp -d) python3 -W ignore -c 'import re,sys,tempfile,pathlib;from sshfs_keeper import config as C;t=open("docs/configuration.md").read().split("--"+">",1)[1];b=re.findall("```toml\n(.*?)```",t,re.S);d=pathlib.Path(tempfile.mkdtemp());fs=[d/f"{i}.toml" for i in range(len(b))];[f.write_text(x) for f,x in zip(fs,b)];M={"[daemon]":C.DaemonConfig,"[api]":C.ApiConfig,"[notifications]":C.NotificationsConfig,"[[mount]]":C.MountConfig,"[[sync]]":C.SyncConfig};N={"required":C.field().default,"none":None,"true":True,"false":False,"`[]`":C.field().default};V=lambda s:N[s.strip("`") if s!="`[]`" else s] if (s.strip("`") in N or s in N) else int(s.strip("`")) if s.strip("`").isdigit() else s.strip("`").strip(chr(34));S={h:re.findall("^\| (`.*?`) \| (.*?) \|",t.split("## "+h+"\n")[1].split("\n## ")[0],re.M) for h in M};R=[(M[h].__dataclass_fields__[n],v) for h in M for k,v in S[h] for n in re.findall("`(\w+)`",k)];bad=not b or any(C.AppConfig.load(f).validate() for f in fs);import json,asyncio,functools,logging,httpx;from sshfs_keeper import notify,mount,overlap as O,sync;LG=[];lh=logging.Handler();lh.emit=lambda r:LG.append(r.getMessage());logging.getLogger().addHandler(lh);J=[];httpx.AsyncClient=functools.partial(httpx.AsyncClient,transport=httpx.MockTransport(lambda r:(J.append(json.loads(r.content)),httpx.Response(200))[1]));asyncio.run(notify.send_webhook("http://x.example","failure","nas",f"sshfs timed out after {mount.MOUNT_TIMEOUT}s"));w=json.loads(re.findall("```json\n(.*?)```",t,re.S)[0]);bw=list(w)!=list(J[0]) or any(w[k]!=J[0][k] for k in ("event","mount","error"));X=re.findall("^\\| `(.*?)` \\| `(.*?)` \\| [*]*(yes|no)[*]* \\|$",t,re.M);bo=len(X)!=5 or any(O.overlap([O.location(a)],[O.location(b)])!=(y=="yes") for a,b,y in X);bl="`"+" ".join(sync._build_lsyncd_cmd(C.SyncConfig("x","/a","/b"))[0][:-1])+"`" not in t;p=d/"r"/"config.toml";p.parent.mkdir();bak=p.with_suffix(".bak");bak.write_text(b[0]);r=C.AppConfig.load(p);br=[m.enabled for m in r.mounts]!=[True] or [s.enabled for s in r.syncs]!=[False];ln=any(f"{k} {chr(39)}{n}{chr(39)}" not in " ".join(LG) for k,n in [("host",r.hosts[0].name),("mount","nas"),("sync","backup")]) or "names each restored host, mount and sync job" not in t;p.write_text("# a comment\n");ln=ln or C.AppConfig.load(p).mounts==[] or "missing or has no table" not in t;p.write_text("[daemon]\n");br=br or C.AppConfig.load(p).mounts!=[];L=C.AppConfig.load(fs[0]);L.mounts=[];L.save();g1=bool(C.AppConfig.load(fs[0]).mounts);L.save(last_mount_deleted=True);g2=bool(C.AppConfig.load(fs[0]).mounts);Z=[bw,bo,bl,br,ln,not g1,g2,bad or len(R)<30 or any(f.default!=V(v) for f,v in R) or {n for k,v in S["[api]"] for n in re.findall("`(\w+)`",k)}!=set(C.ApiConfig.__dataclass_fields__)];sys.exit(repr(Z) if any(Z) else 0)'
 see: cli.md
 -->
 
@@ -57,14 +57,14 @@ a missing or empty required field, or an `interval` below 1.
 
 ### Restore from the backup
 
-When the file is missing or holds no settings at the start, the daemon restores the first valid backup next to it:
+When the file is missing or has no table at the start, the daemon restores the first valid backup next to it:
 `config.bak`, then `config.toml.bak`. With no backup, it starts with the defaults and no mounts.
 
 - The mounts, the hosts and the other settings come back as they were.
 - **All sync jobs come back with `enabled = false`**, because a sync can delete files at its target. Look at each job, then enable it.
-- The log names each item that the daemon restored.
+- The log names each restored host, mount and sync job.
 
-A file with any setting takes nothing from the backup. When it has no mounts and the backup has some, the log says so.
+A file with any table takes nothing from the backup. When it has no mounts and the backup has some, the log says so.
 A reload never restores a backup.
 
 ## [daemon]
@@ -174,7 +174,9 @@ A job that you start by hand waits too.
 | `nas:/data` | `nas.example:/data` | **no** |
 
 The daemon ignores the user, and follows symbolic links of local paths.
-A remote path without a `/` at the start is in the home directory, which the daemon does not know. It matches each absolute path on that host.
+A remote path without a `/` at the start is in the home directory, which the daemon does not know. It matches each absolute path on that host. See [issue #16](https://github.com/TigreGotico/sshfs-keeper/issues/16).
+
+When the daemon cannot write to `locks/`, for example on a full disk, the job does not run and the log gets an error every 5 seconds. See [issue #16](https://github.com/TigreGotico/sshfs-keeper/issues/16).
 
 The daemon does **not** see that these are the same files:
 

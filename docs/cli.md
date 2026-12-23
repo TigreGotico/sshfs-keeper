@@ -40,10 +40,12 @@ sshfs-keeper install-service  # write the service file
 ```
 
 `syncs --trigger` makes the job due. The job starts in 5 seconds, or [after a job that uses the same files](configuration.md#jobs-that-use-the-same-files).
+It has no effect on a job that is running. A disabled job does not run: it stays due until you enable it.
 
 `start` exits with status 1 when the file has an error or when the port is taken.
 When another daemon already runs, the message gives its process ID, and that daemon runs on.
-Run one daemon for each user: a second daemon on another port replaces the process ID in the file that `reload` reads.
+Run one daemon for each user: a second daemon on another port replaces the process ID in the file that `reload` reads,
+and deletes the file when it stops. See [issue #17](https://github.com/TigreGotico/sshfs-keeper/issues/17).
 
 `reload` reads the process ID of the daemon from `~/.config/sshfs-keeper/daemon.pid`.
 [Architecture](architecture.md#reload) lists what a reload applies.
