@@ -27,7 +27,6 @@ class SyncStatus(str, Enum):
     RUNNING = "running"
     OK = "ok"
     FAILED = "failed"
-    DISABLED = "disabled"
 
 
 @dataclass
