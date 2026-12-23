@@ -2,15 +2,19 @@
 
 import argparse
 import asyncio
+import errno
 import logging
 import logging.handlers
 import os
+import re
 import signal
+import socket
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Optional
 
+import psutil
 import uvicorn
 
 from sshfs_keeper.access import warn_if_exposed
@@ -105,11 +109,9 @@ def _write_pid() -> None:
 
 
 def _remove_pid() -> None:
-    """Remove :data:`_PID_FILE` if it exists."""
-    try:
-        _PID_FILE.unlink()
-    except FileNotFoundError:
-        pass
+    """Remove :data:`_PID_FILE` when it names this process."""
+    if _read_daemon_pid() == os.getpid():
+        _PID_FILE.unlink(missing_ok=True)
 
 
 def _read_daemon_pid() -> Optional[int]:
@@ -124,11 +126,42 @@ def _read_daemon_pid() -> Optional[int]:
         return None
 
 
-async def _run(config: AppConfig) -> None:
+def _running_daemon() -> Optional[int]:
+    """Return the PID of the daemon that :data:`_PID_FILE` names, when it is alive."""
+    pid = _read_daemon_pid()
+    try:
+        command = " ".join(psutil.Process(pid).cmdline()) if pid else ""
+    except psutil.Error:
+        return None
+    return pid if re.search("sshfs[-_]keeper", command) else None  # else another program got the PID
+
+
+def _listen(host: str, port: int) -> list[socket.socket]:
+    """Open the API port on each address of *host*. Raises OSError when that is not possible."""
+    sockets: list[socket.socket] = []
+    unavailable: Optional[OSError] = None
+    infos = socket.getaddrinfo(host or None, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    for family, address in dict.fromkeys((info[0], info[4]) for info in infos):
+        try:
+            sockets.append(socket.create_server(address, family=family, backlog=2048))
+        except OSError as exc:
+            if exc.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                unavailable = exc  # "localhost" can name ::1 on a machine without IPv6
+                continue
+            for sock in sockets:
+                sock.close()
+            raise
+    if unavailable and not sockets:
+        raise unavailable
+    return sockets
+
+
+async def _run(config: AppConfig, sockets: list[socket.socket]) -> None:
     """Run the full daemon: monitor + sync manager + API server.
 
     Args:
         config: Loaded application configuration.
+        sockets: Listening sockets for the API server.
     """
     monitor = Monitor(config)
     sync_states = {s.name: SyncState(config=s) for s in config.syncs}
@@ -165,7 +198,7 @@ async def _run(config: AppConfig) -> None:
         timeout_graceful_shutdown=3,  # an open dashboard holds an event stream that never ends
     )
     server = uvicorn.Server(server_config)
-    server_task = asyncio.create_task(server.serve(), name="uvicorn")
+    server_task = asyncio.create_task(server.serve(sockets=sockets), name="uvicorn")
 
     log = logging.getLogger(__name__)
 
@@ -267,6 +300,15 @@ def _cmd_start(args: argparse.Namespace) -> None:
             print(f"  • {e}", file=sys.stderr)
         sys.exit(1)
 
+    try:
+        sockets = _listen(config.api.host, config.api.port)
+    except OSError as exc:
+        print(f"Cannot listen on {config.api.host}:{config.api.port}: {exc.strerror}", file=sys.stderr)
+        pid = _running_daemon()
+        if pid:
+            print(f"An sshfs-keeper daemon already runs (PID {pid}).", file=sys.stderr)
+        sys.exit(1)
+
     log.info(
         "sshfs-keeper starting — %d mount(s), web UI on http://%s:%d",
         len(config.mounts),
@@ -277,7 +319,7 @@ def _cmd_start(args: argparse.Namespace) -> None:
 
     _write_pid()
     try:
-        asyncio.run(_run(config))
+        asyncio.run(_run(config, sockets))
     except KeyboardInterrupt:
         pass
     finally:

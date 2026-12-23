@@ -23,7 +23,9 @@ import pytest
 from sshfs_keeper import api as api_module
 from sshfs_keeper.config import AppConfig, DaemonConfig, MountConfig
 from sshfs_keeper.main import (
+    _cmd_start,
     _do_reload,
+    _listen,
     _read_daemon_pid,
     _remove_pid,
     _setup_logging,
@@ -517,3 +519,50 @@ def test_shutdown_interrupts_a_transfer_that_a_late_request_starts(tmp_path: Pat
         assert response.result(timeout=30).status_code == 200
         assert daemon.wait(timeout=15) == 0
         _assert_interrupted(tmp_path, daemon)
+
+
+def test_a_second_daemon_leaves_the_first_one_alone(tmp_path: Path) -> None:
+    pid_file = tmp_path / ".config" / "sshfs-keeper" / "daemon.pid"
+    with _daemon(tmp_path) as (daemon, _):
+        second = subprocess.run(
+            [sys.executable, "-m", "sshfs_keeper.main", "-c", str(tmp_path / "config.toml"), "start"],
+            env={**os.environ, "HOME": str(tmp_path)}, capture_output=True, text=True, timeout=60,
+        )
+        assert pid_file.read_text() == str(daemon.pid)
+        assert second.returncode == 1
+        assert "Address already in use" in second.stderr
+        assert f"An sshfs-keeper daemon already runs (PID {daemon.pid})." in second.stderr
+        assert "Traceback" not in second.stderr
+        daemon.terminate()
+        assert daemon.wait(timeout=15) == 0
+    assert not pid_file.exists()
+
+
+@pytest.mark.parametrize("pid", ["", "1"], ids=["no-daemon", "pid-of-another-program"])
+def test_a_port_of_another_program_is_not_called_a_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], pid: str,
+) -> None:
+    monkeypatch.setattr("sshfs_keeper.main._PID_FILE", tmp_path / "daemon.pid")
+    (tmp_path / "daemon.pid").write_text(pid)
+    with socket.create_server(("127.0.0.1", 0)) as other:
+        config = tmp_path / "config.toml"
+        config.write_text(f'[api]\nhost = "127.0.0.1"\nport = {other.getsockname()[1]}\n')
+        with pytest.raises(SystemExit) as exit_info:
+            _cmd_start(SimpleNamespace(config=config, check_interval=None, port=None))
+    assert exit_info.value.code == 1
+    err = capsys.readouterr().err
+    assert ("Cannot listen on 127.0.0.1" in err, "already runs" in err) == (True, False)
+
+
+def test_listen_opens_each_address_of_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The second address is not on this machine, like ::1 without IPv6."""
+    found = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in ("127.0.0.1", "192.0.2.1", "127.0.0.1")]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: found)
+    sockets = _listen("name", 0)
+    addresses = [s.getsockname()[0] for s in sockets]
+    for s in sockets:
+        s.close()
+    assert addresses == ["127.0.0.1"]
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: found[1:2])
+    with pytest.raises(OSError):
+        _listen("name", 0)
