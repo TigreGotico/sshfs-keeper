@@ -3,7 +3,7 @@
 covers: each table and field of config.toml, with its default
 source: sshfs_keeper/config.py, sshfs_keeper/mount.py, sshfs_keeper/sync.py, sshfs_keeper/notify.py
 generated: no
-verify: python3 -c 'import re,sys,tempfile,pathlib;from sshfs_keeper.config import AppConfig as A;t=open("docs/configuration.md").read();b=re.findall("```toml\n(.*?)```",t,re.S);d=pathlib.Path(tempfile.mkdtemp());fs=[d/f"{i}.toml" for i in range(len(b))];[f.write_text(x) for f,x in zip(fs,b)];sys.exit(not b or any(A.load(f).validate() for f in fs))'
+verify: HOME=$(mktemp -d) python3 -c 'import re,sys,tempfile,pathlib;from sshfs_keeper import config as C;t=open("docs/configuration.md").read();b=re.findall("```toml\n(.*?)```",t,re.S);d=pathlib.Path(tempfile.mkdtemp());fs=[d/f"{i}.toml" for i in range(len(b))];[f.write_text(x) for f,x in zip(fs,b)];M={"[daemon]":C.DaemonConfig,"[api]":C.ApiConfig,"[notifications]":C.NotificationsConfig,"[[mount]]":C.MountConfig,"[[sync]]":C.SyncConfig};N={"required":C.field().default,"none":None,"true":True,"false":False,"`[]`":C.field().default};V=lambda s:N[s.strip("`") if s!="`[]`" else s] if (s.strip("`") in N or s in N) else int(s.strip("`")) if s.strip("`").isdigit() else s.strip("`").strip(chr(34));S={h:re.findall("^\| (`.*?`) \| (.*?) \|",t.split("## "+h+"\n")[1].split("\n## ")[0],re.M) for h in M};R=[(M[h].__dataclass_fields__[n],v) for h in M for k,v in S[h] for n in re.findall("`(\w+)`",k)];sys.exit(not b or any(C.AppConfig.load(f).validate() for f in fs) or len(R)<30 or any(f.default!=V(v) for f,v in R) or {n for k,v in S["[api]"] for n in re.findall("`(\w+)`",k)}!=set(C.ApiConfig.__dataclass_fields__))'
 see: cli.md
 -->
 
@@ -43,7 +43,11 @@ interval = 3600
 
 With no file, the daemon starts with the defaults and no mounts. The dashboard and the API write the file.
 A write goes to a temporary file first, then replaces the old file, and keeps the old one as `config.bak`.
-The written file does not keep your comments. A value that holds a `"` character makes the written file invalid.
+Both files get mode 600. The written file does not keep your comments.
+
+The daemon does not write a file without mounts over a file that has mounts. When you delete the last mount
+with the dashboard or the API, the file keeps it, and later changes are not saved until a mount exists again.
+To remove the last mount, stop the daemon and edit the file.
 
 ## [daemon]
 
@@ -61,9 +65,10 @@ The written file does not keep your comments. A value that holds a `"` character
 
 | Field | Default | Effect |
 | :--- | :--- | :--- |
-| `host` | `"0.0.0.0"` | Listen address. |
+| `host` | `"127.0.0.1"` | Listen address. For access from the network, set `"0.0.0.0"` and an `api_key`. |
 | `port` | `8765` | Listen port. |
-| `api_key` | none | Key for the write routes. See [Security](security.md). |
+| `api_key` | none | Key for the dashboard, `/api/` and `/fragments/`. See [Authentication](api.md#authentication). |
+| `allowed_hosts` | `[]` | More names that clients use for the daemon, such as the DNS name of a reverse proxy. See [Host and origin checks](api.md#host-and-origin-checks). |
 | `ssl_certfile`, `ssl_keyfile` | none | TLS certificate and key. Set both. |
 
 ## [notifications]
@@ -75,7 +80,14 @@ The written file does not keep your comments. A value that holds a `"` character
 | `on_recovery` | `true` | Send when a mount attempt succeeds. |
 | `on_backoff` | `false` | Send when the backoff starts or grows. |
 
-The body holds `event` (`failure`, `recovery` or `backoff`), `mount`, `error` and `timestamp`.
+The body holds `event` (`failure`, `recovery` or `backoff`), `mount`, `error` and `timestamp`:
+
+```json
+{"event": "failure", "mount": "nas", "error": "sshfs timed out after 30s", "timestamp": "2024-03-23T22:56:07+00:00"}
+```
+
+The daemon cannot change this format. Slack webhooks read a `text` field and Discord webhooks read a `content` field,
+so these services need a relay that changes the body.
 
 ## [[mount]]
 
@@ -89,6 +101,9 @@ The body holds `event` (`failure`, `recovery` or `backoff`), `mount`, `error` an
 | `identity` | none | SSH private key file. |
 | `identity_passphrase` | none | Passphrase of the key, in plain text. sshfs mounts only: the daemon runs `ssh-add` before each attempt, so it needs a running ssh agent. |
 | `enabled` | `true` | With `false`, the daemon does not check the mount. |
+
+The user, the host and the path in `remote`, and the path in `local`, must not start with `-`.
+The same rule applies to `source` and `target` of a sync job. For a local path, write `./-name`.
 
 For sshfs, the daemon adds `StrictHostKeyChecking=accept-new` and `BatchMode=yes`.
 
@@ -115,7 +130,7 @@ An rclone remote can also use another backend, such as `:ftp,host=...:/path` or 
 
 rsync, lsyncd and rclone exit codes 0 and 24 count as success.
 The daemon stops the wait for one target after 1 hour.
-The daemon runs lsyncd one time for each interval, with `--oneshot`. It does not watch for file changes.
+For lsyncd, the daemon runs `lsyncd --oneshot` at each interval. It does not watch for file changes.
 
 ## [[host]]
 

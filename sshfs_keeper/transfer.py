@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import signal
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -10,10 +11,15 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
+from sshfs_keeper.args import check_operand, quote_rsh
+
 log = logging.getLogger(__name__)
 
 _MAX_HISTORY = 50
 _MAX_OUTPUT_LINES = 200
+_SIGNAL_EXIT_CODES = (20, -signal.SIGTERM, -signal.SIGINT)  # rsync exits with 20
+_STOP_TIMEOUT = 5
+"""Seconds that a transfer gets to end after SIGTERM."""
 
 
 class TransferStatus(str, Enum):
@@ -69,6 +75,8 @@ class TransferState:
     output: list[str] = field(default_factory=list)
     last_progress: str = ""
     error: Optional[str] = None
+    _run: int = field(default=0, repr=False)
+    """Number of the latest run; a resume starts another one."""
     _proc: Optional["asyncio.subprocess.Process"] = field(default=None, repr=False)  # type: ignore[type-arg]
 
 
@@ -82,15 +90,16 @@ def _build_cmd(req: TransferRequest) -> list[str]:
         Argument list for :func:`asyncio.create_subprocess_exec`.
 
     Raises:
-        ValueError: When ``req.protocol`` is not recognised.
+        ValueError: When ``req.protocol`` is not recognised, or a path reads as an option.
     """
     extra = req.options.split() if req.options.strip() else []
+    operands = [check_operand(req.source), check_operand(req.dest)]
 
     if req.protocol == "local":
         cmd = ["rsync", "-az", "--partial", "--progress", "-v"]
         if req.move:
             cmd.append("--remove-source-files")
-        return cmd + extra + [req.source, req.dest]
+        return cmd + extra + operands
 
     if req.protocol == "rsync_ssh":
         cmd = ["rsync", "-az", "--partial", "--progress", "-v"]
@@ -98,22 +107,23 @@ def _build_cmd(req: TransferRequest) -> list[str]:
             cmd.append("--remove-source-files")
         ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
         if req.identity:
-            ssh += f" -i {req.identity}"
+            ssh += f" -i {quote_rsh(req.identity)}"
         cmd += ["-e", ssh]
-        return cmd + extra + [req.source, req.dest]
+        return cmd + extra + operands
 
     if req.protocol == "scp":
-        cmd = ["scp", "-r"]
+        # -s selects the SFTP protocol, where no remote shell reads the path.
+        cmd = ["scp", "-r", "-s", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
         if req.identity:
             cmd += ["-i", req.identity]
-        return cmd + extra + [req.source, req.dest]
+        return cmd + extra + operands
 
     if req.protocol == "rclone":
         verb = "move" if req.move else "copy"
         cmd = ["rclone", verb, "--progress", "--stats-one-line"]
         if req.identity:
             cmd += ["--sftp-key-file", req.identity]
-        return cmd + extra + [req.source, req.dest]
+        return cmd + extra + operands
 
     raise ValueError(f"Unknown transfer protocol: {req.protocol!r}")
 
@@ -129,6 +139,7 @@ class TransferManager:
     def __init__(self, persist_path: Optional[Path] = None) -> None:
         self._transfers: dict[str, TransferState] = {}
         self._history: list[str] = []  # newest-first list of IDs
+        self._tasks: dict[asyncio.Task[None], TransferState] = {}
         self._persist_path = persist_path
         if persist_path:
             self._load_from_disk()
@@ -270,7 +281,7 @@ class TransferManager:
             self._transfers.pop(old, None)
 
         self._save_to_disk()
-        asyncio.create_task(self._run(state), name=f"transfer-{tid}")
+        self._launch(state)
         return tid
 
     async def resume(self, tid: str) -> bool:
@@ -300,7 +311,7 @@ class TransferManager:
             self._history.remove(tid)
         self._history.insert(0, tid)
         self._save_to_disk()
-        asyncio.create_task(self._run(state), name=f"transfer-{tid}")
+        self._launch(state)
         return True
 
     async def cancel(self, tid: str) -> bool:
@@ -328,9 +339,56 @@ class TransferManager:
         self._save_to_disk()
         return True
 
+    async def stop(self) -> None:
+        """Interrupt the active transfers and wait until their processes end."""
+        for state in self._tasks.values():
+            if state.status in (TransferStatus.PENDING, TransferStatus.RUNNING):
+                state.status = TransferStatus.INTERRUPTED
+                state.error = "Daemon stopped while transfer was in progress"
+                state.ended_at = time.time()
+            if state._proc and state._proc.returncode is None:
+                state._proc.terminate()
+        await self._wait_for_end(list(self._tasks))
+        self._save_to_disk()
+
     # ------------------------------------------------------------------
 
-    async def _run(self, state: TransferState) -> None:
+    async def _wait_for_end(self, tasks: "list[asyncio.Task[None]]") -> None:
+        """Wait until *tasks* end, and kill the processes that outlast the time limit.
+
+        Cancelling a task while asyncio starts its process can block forever,
+        so cancellation is the last step, for output that stays open after the kill.
+        """
+        if not tasks:
+            return
+        _, late = await asyncio.wait(tasks, timeout=_STOP_TIMEOUT)
+        if not late:
+            return
+        for task in late:
+            proc = self._tasks[task]._proc
+            if proc and proc.returncode is None:
+                proc.kill()
+        _, late = await asyncio.wait(late, timeout=1)
+        for task in late:
+            task.cancel()
+
+    def _launch(self, state: TransferState) -> None:
+        """Start a run of *state* that begins when its earlier runs have ended."""
+        earlier = [task for task, other in self._tasks.items() if other is state]
+        state._run += 1
+        task = asyncio.create_task(self._run(state, state._run, earlier), name=f"transfer-{state.id}")
+        self._tasks[task] = state
+        task.add_done_callback(self._tasks.pop)
+
+    async def _run(self, state: TransferState, run: int, earlier: "list[asyncio.Task[None]]") -> None:
+        await self._wait_for_end(earlier)
+        if state._run != run or state.status != TransferStatus.PENDING:
+            return  # cancelled, interrupted or resumed again before the start
+
+        def is_active() -> bool:
+            return state._run == run and state.status == TransferStatus.RUNNING
+
+        state.output.clear()
         state.status = TransferStatus.RUNNING
         state.started_at = time.time()
 
@@ -357,6 +415,8 @@ class TransferManager:
                 stderr=asyncio.subprocess.PIPE,
             )
             state._proc = proc
+            if not is_active() and proc.returncode is None:
+                proc.terminate()  # cancelled or interrupted while the process started
 
             async def _drain(stream: object) -> None:
                 """Read stream chunks (split on \\n or \\r) into state.
@@ -394,19 +454,17 @@ class TransferManager:
                         raw_line = buf[:next_sep]
                         buf = buf[next_sep + 1:]
                         line = raw_line.decode(errors="replace").strip()
-                        if not line:
-                            continue
+                        if not line or not is_active():
+                            continue  # a process that ends still needs its output read
                         state.output.append(line)
                         if len(state.output) > _MAX_OUTPUT_LINES:
                             state.output.pop(0)
                         if "%" in line or "xfr#" in line or "Transferred" in line:
                             state.last_progress = line
-                        if state.status == TransferStatus.CANCELLED:
-                            return
                 # flush remainder
                 if buf:
                     line = buf.decode(errors="replace").strip()
-                    if line:
+                    if line and is_active():
                         state.output.append(line)
 
             assert proc.stdout is not None
@@ -414,13 +472,17 @@ class TransferManager:
             await asyncio.gather(_drain(proc.stdout), _drain(proc.stderr))
             await proc.wait()
 
-            if state.status == TransferStatus.CANCELLED:
+            if not is_active():
                 return
 
             # rsync exit 24 = "vanished source files" — treated as success
             if proc.returncode in (0, 24):
                 state.status = TransferStatus.DONE
                 log.info("[transfer:%s] done (exit %d)", state.id, proc.returncode)
+            elif proc.returncode in _SIGNAL_EXIT_CODES:
+                state.status = TransferStatus.INTERRUPTED
+                state.error = "A signal stopped the transfer"
+                log.warning("[transfer:%s] stopped by a signal (exit %d)", state.id, proc.returncode)
             else:
                 state.status = TransferStatus.FAILED
                 state.error = (
@@ -440,16 +502,19 @@ class TransferManager:
                 "rclone": "rclone",
                 "local": "rsync",
             }.get(state.request.protocol, state.request.protocol)
-            state.status = TransferStatus.FAILED
-            state.error = f"{proto_tool} not found — is it installed?"
-            log.error("[transfer:%s] %s", state.id, state.error)
+            error = f"{proto_tool} not found — is it installed?"
+            log.error("[transfer:%s] %s", state.id, error)
+            if is_active():
+                state.status = TransferStatus.FAILED
+                state.error = error
 
         except Exception as exc:
-            state.status = TransferStatus.FAILED
-            state.error = str(exc)
+            if is_active():
+                state.status = TransferStatus.FAILED
+                state.error = str(exc)
             log.error("[transfer:%s] unexpected error: %s", state.id, exc)
 
         finally:
-            if state.ended_at is None:
+            if state._run == run and state.ended_at is None:
                 state.ended_at = time.time()
             self._save_to_disk()

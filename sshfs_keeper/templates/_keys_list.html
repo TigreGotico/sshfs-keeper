@@ -1,5 +1,5 @@
 {% for k in keys %}
-<div class="key-row" id="keyrow-{{ k }}">
+<div class="key-row" id="keyrow-{{ k | urlencode }}">
   <span class="key-name">🔑 {{ k }}</span>
   <span class="key-path">~/.config/sshfs-keeper/keys/{{ k }}</span>
   <button class="btn btn-del"

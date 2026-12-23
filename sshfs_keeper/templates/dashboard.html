@@ -5,9 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>sshfs-keeper</title>
   <!-- HTMX core + extensions -->
-  <script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js" defer></script>
-  <script src="https://unpkg.com/htmx-ext-sse@2.2.2/sse.js" defer></script>
-  <script src="https://unpkg.com/htmx-ext-json-enc@2.0.1/json-enc.js" defer></script>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -522,8 +519,8 @@
             <td style="padding:0.5rem;font-family:monospace;font-size:0.75rem">{{ h.user }}@{{ h.hostname }}{% if h.port != 22 %}:{{ h.port }}{% endif %}</td>
             <td style="padding:0.5rem;color:var(--dimmed);font-size:0.75rem">{{ h.identity.split('/')[-1] if h.identity else '(default)' }}</td>
             <td style="padding:0.5rem;text-align:right;white-space:nowrap">
-              <button class="btn btn-sm btn-muted" onclick="openHostModal('{{ h.name }}','{{ h.hostname }}','{{ h.user }}',{{ h.port }},'{{ h.identity or '' }}')">Edit</button>
-              <button class="btn btn-sm btn-danger" type="button" onclick="deleteHost('{{ h.name }}')">Delete</button>
+              <button class="btn btn-sm btn-muted" onclick="openHostModal({{ h.name | tojson | forceescape }},{{ h.hostname | tojson | forceescape }},{{ h.user | tojson | forceescape }},{{ h.port | tojson | forceescape }},{{ (h.identity or '') | tojson | forceescape }})">Edit</button>
+              <button class="btn btn-sm btn-danger" type="button" onclick="deleteHost({{ h.name | tojson | forceescape }})">Delete</button>
             </td>
           </tr>
           {% else %}
@@ -925,6 +922,67 @@
 <div class="toast" id="toast"></div>
 
 <script>
+  // ---- API key (the unlock page stores it; empty when the daemon has no key) ----
+  const API_KEY = sessionStorage.getItem('apiKey') || '';
+
+  function askForKey() {
+    sessionStorage.removeItem('apiKey');
+    location.reload();
+  }
+  async function apiFetch(url, options = {}) {
+    const headers = API_KEY ? { 'X-API-Key': API_KEY } : {};
+    const r = await fetch(url, { ...options, headers });
+    if (r.status === 401) askForKey();
+    return r;
+  }
+  document.addEventListener('htmx:configRequest', (e) => {
+    if (API_KEY) e.detail.headers['X-API-Key'] = API_KEY;
+  });
+  document.addEventListener('htmx:responseError', (e) => {
+    if (e.detail.xhr.status === 401) askForKey();
+  });
+
+  // EventSource cannot send a header, so read the event stream with fetch.
+  class KeyedEventSource extends EventTarget {
+    constructor(url) {
+      super();
+      this.readyState = EventSource.CONNECTING;
+      this._abort = new AbortController();
+      this._read(url);
+    }
+    close() {
+      this.readyState = EventSource.CLOSED;
+      this._abort.abort();
+    }
+    async _read(url) {
+      try {
+        const r = await apiFetch(url, { signal: this._abort.signal });
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        this.readyState = EventSource.OPEN;
+        this.onopen?.(new Event('open'));
+        const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+        let buffer = '';
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += value;
+          const messages = buffer.split('\n\n');
+          buffer = messages.pop();
+          messages.forEach(m => this._emit(m));
+        }
+      } catch (err) {
+        if (this._abort.signal.aborted) return;
+      }
+      // The htmx extension opens a new source when a closed one reports an error.
+      this.readyState = EventSource.CLOSED;
+      this.onerror?.(new Event('error'));
+    }
+    _emit(message) {
+      const field = name => message.split('\n').filter(l => l.startsWith(name + ': ')).map(l => l.slice(name.length + 2)).join('\n');
+      if (field('data')) this.dispatchEvent(new MessageEvent(field('event') || 'message', { data: field('data') }));
+    }
+  }
+
   // ---- tabs (minimal JS — CSS only alternative would need :target anchors) ----
   function switchTab(name) {
     const panels = ['mounts','syncs','transfers','hosts','keys','logs','settings','notifications'];
@@ -960,7 +1018,7 @@
   function closeHostModal() { document.getElementById('host-overlay').classList.remove('open'); }
   function deleteHost(name) {
     if (!confirm(`Delete host "${name}"?`)) return;
-    fetch(`/api/hosts/${encodeURIComponent(name)}`, { method: 'DELETE' })
+    apiFetch(`/api/hosts/${encodeURIComponent(name)}`, { method: 'DELETE' })
       .then(r => {
         if (r.ok) { toast(`Host "${name}" deleted`); location.reload(); }
         else r.json().then(d => toast(d.detail || 'Delete failed', false));
@@ -1082,7 +1140,7 @@
     if (!file) return;
     const form = new FormData();
     form.append('file', file);
-    const r = await fetch('/api/keys', { method: 'POST', body: form });
+    const r = await apiFetch('/api/keys', { method: 'POST', body: form });
     const d = await r.json();
     if (d.name) {
       toast(`Key "${d.name}" uploaded ✔`);
@@ -1110,7 +1168,7 @@
   // ---- logs tab ----
   let _logAutoScroll = true;
   function loadLogs() {
-    fetch('/api/logs?lines=500')
+    apiFetch('/api/logs?lines=500')
       .then(r => r.json())
       .then(d => {
         const viewer = document.getElementById('log-viewer');
@@ -1121,13 +1179,15 @@
           const allowed = levels[filter] || [];
           lines = lines.filter(l => allowed.some(lv => l.includes(`[${lv}]`)));
         }
-        viewer.innerHTML = lines.map(l => {
-          let cls = '';
-          if (l.includes('[ERROR]')) cls = 'style="color:var(--danger-fg)"';
-          else if (l.includes('[WARNING]')) cls = 'style="color:var(--b-stale-fg)"';
-          else if (l.includes('[DEBUG]')) cls = 'style="color:var(--dimmed)"';
-          return `<div ${cls}>${l.replace(/</g,'&lt;')}</div>`;
-        }).join('') || '<div style="color:var(--dimmed)">No log entries yet.</div>';
+        const rows = lines.map(l => {
+          const row = document.createElement('div');
+          if (l.includes('[ERROR]')) row.style.color = 'var(--danger-fg)';
+          else if (l.includes('[WARNING]')) row.style.color = 'var(--b-stale-fg)';
+          else if (l.includes('[DEBUG]')) row.style.color = 'var(--dimmed)';
+          row.textContent = l;
+          return row;
+        });
+        viewer.replaceChildren(...(rows.length ? rows : ['No log entries yet.']));
         if (_logAutoScroll) viewer.scrollTop = viewer.scrollHeight;
       })
       .catch(() => {
@@ -1218,7 +1278,7 @@
     title.textContent = `Transfer ${id} — output`;
     output.textContent = 'Loading…';
     overlay.classList.add('open');
-    fetch(`/api/transfers/${id}/log`)
+    apiFetch(`/api/transfers/${id}/log`)
       .then(r => r.json())
       .then(d => { output.textContent = (d.lines || []).join('\n') || '(no output yet)'; })
       .catch(() => { output.textContent = 'Failed to load output.'; });
@@ -1245,7 +1305,7 @@
       ? `/api/hosts/${encodeURIComponent(_fileBrowserHost)}/browse?path=${encodeURIComponent(_fileBrowserPath)}`
       : `/api/browse?path=${encodeURIComponent(_fileBrowserPath)}`;
 
-    fetch(endpoint)
+    apiFetch(endpoint)
       .then(r => r.json())
       .then(d => {
         document.getElementById('browser-path').textContent = d.path;
@@ -1320,6 +1380,13 @@
     document.getElementById('tr-source').value = srcHost ? `resolve:${srcHost}:${srcPath}` : srcPath;
     document.getElementById('tr-dest').value = dstHost ? `resolve:${dstHost}:${dstPath}` : dstPath;
   });
+</script>
+<!-- Without defer: a deferred extension can load too late when the unlock page writes this document. -->
+<script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js" integrity="sha384-HGfztofotfshcF7+8n44JQL2oJmowVChPTg48S+jvZoztPfvwD79OC/LTtG6dMp+" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/htmx-ext-sse@2.2.2/sse.js" integrity="sha384-fw+eTlCc7suMV/1w/7fr2/PmwElUIt5i82bi+qTiLXvjRXZ2/FkiTNA/w0MhXnGI" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/htmx-ext-json-enc@2.0.1/json-enc.js" integrity="sha384-fU2gwx20YcGXySGydrPaoJC4ea0NrbR57aVtU79A0lmU41xUEo5d1Z99US+p4ox2" crossorigin="anonymous"></script>
+<script>
+  if (API_KEY) htmx.createEventSource = url => new KeyedEventSource(url);
 </script>
 </body>
 </html>

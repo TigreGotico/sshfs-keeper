@@ -22,7 +22,7 @@ BASE=http://localhost:8765
 AUTH="-H 'X-API-Key: YOUR_KEY'"
 ```
 
-Read endpoints (GET) never require auth. Write endpoints (POST/PUT/DELETE/PATCH) require `X-API-Key` only when `api.api_key` is configured.
+When `api.api_key` is configured, each endpoint under `/api/` requires `X-API-Key`. `/health` and `/metrics` are open.
 
 ---
 

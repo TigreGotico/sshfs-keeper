@@ -3,7 +3,7 @@
 covers: what sshfs-keeper does, how to install it, and a local quickstart
 source: sshfs_keeper/, pyproject.toml
 generated: no
-verify: python3 -c 'import re,sys,tempfile,pathlib;from sshfs_keeper.config import AppConfig as A;t=open("README.md").read();b=re.findall("```toml\n(.*?)```",t,re.S);d=pathlib.Path(tempfile.mkdtemp());fs=[d/f"{i}.toml" for i in range(len(b))];[f.write_text(x) for f,x in zip(fs,b)];sys.exit(not b or any(A.load(f).validate() for f in fs))'
+verify: python3 -c 'import re,sys,os,socket,subprocess as S,tempfile,time,pathlib as P;d=tempfile.mkdtemp();s=socket.socket();s.bind(("127.0.0.1",0));p=str(s.getsockname()[1]);s.close();f=lambda x:x.replace("8765",p).replace("/tmp/demo",d+"/demo");B=lambda k,t:re.findall("```"+k+"\n(.*?)```",t,re.S);r=open("README.md").read();e=dict(os.environ,HOME=d);c=P.Path(d,".config/sshfs-keeper");c.mkdir(parents=True);(c/"config.toml").write_text(f(B("toml",r)[0]));m,g=f(B("bash",r)[1]).strip().split("\n");S.run(m,shell=True,env=e);q=S.Popen(g.split(),env=e);time.sleep(6);o=S.run(f(B("bash",r)[2]),shell=True,env=e,capture_output=True,text=True).stdout;q.terminate();q.wait();sys.exit(o!=B("text",r)[0])'
 see: docs/index.md
 -->
 
@@ -11,21 +11,20 @@ sshfs-keeper is a daemon that watches SSHFS and rclone mounts and mounts them ag
 It also runs rsync, lsyncd or rclone sync jobs, and serves a web dashboard, an HTTP API and Prometheus metrics.
 It runs on Linux and macOS.
 
-> **Warning.** By default the daemon listens on all interfaces (`0.0.0.0:8765`) with no API key.
-> Then any machine that reaches the port can change its configuration and make it run commands.
-> Set `host = "127.0.0.1"`, and read [Security](docs/security.md) before you open the port.
+> **Warning.** Access to the API equals command access as the user that runs the daemon.
+> The daemon listens on `127.0.0.1:8765` by default, with no API key.
+> Set `api_key` before you set another `host`, and read [Security](docs/security.md) first.
 
 ## Install
 
-The package is not on PyPI. Install it from a clone of this repository:
+The package needs Python 3.11 or later. It is not on PyPI. Install it from a clone of this repository:
 
 ```bash
 uv tool install .
 ```
 
-Do not install with `--prerelease=allow`. That option selects a prerelease of `httpx`, and the command line client fails.
-
 Mounts need the `sshfs` or `rclone` program. Sync jobs need `rsync`, `lsyncd` or `rclone`.
+Transfers with `scp` need an OpenSSH client that has `scp -s` (8.7 or later).
 
 ## Quickstart
 
@@ -55,7 +54,7 @@ sshfs-keeper start
 3. In a second terminal, after the first run of the job:
 
 ```bash
-curl -s http://127.0.0.1:8765/health
+curl -s -w '\n' http://127.0.0.1:8765/health
 ls /tmp/demo/dst
 ```
 
@@ -75,7 +74,7 @@ The dashboard is at <http://127.0.0.1:8765>. To add a mount, see [Getting starte
 | [Configuration](docs/configuration.md) | Each field of `config.toml`. |
 | [Command line](docs/cli.md) | Each subcommand. |
 | [HTTP API](docs/api.md) | Each route and which routes need the key. |
-| [Security](docs/security.md) | What is protected and what is not. |
+| [Security](docs/security.md) | What the API key protects, and the settings for access from a network. |
 | [Architecture](docs/architecture.md) | How mounts, sync jobs and reload work. |
 
 ## License

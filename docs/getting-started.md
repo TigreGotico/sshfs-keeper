@@ -40,6 +40,8 @@ identity = "/home/user/.ssh/id_ed25519"
 
 The scripts `install.sh` (Linux) and `install-macos.sh` (macOS) install the package and the service in one step.
 `install.sh` also turns on lingering, so the service starts without a login.
+On macOS, sshfs needs macFUSE: `brew install macfuse sshfs`. Allow macFUSE in System Settings, under Privacy & Security.
+Both scripts make an example `config.toml` with mode 600 when there is none.
 The daemon does not run on Windows, because it registers a `SIGHUP` handler.
 
 ---

@@ -1,6 +1,6 @@
-<div class="card" id="card-{{ m.name }}"
+<div class="card" id="card-{{ m.name | urlencode }}"
      hx-get="/fragments/mounts/{{ m.name | urlencode }}"
-     hx-trigger="sse:mount_update_{{ m.name }}"
+     hx-trigger="sse:mount_update_{{ m.name | urlencode }}"
      hx-swap="outerHTML">
   <div class="card-header">
     <span class="card-name" title="{{ m.name }}">{{ m.name }}</span>
@@ -41,7 +41,7 @@
       hx-on::after-request="htmx.trigger('#mounts-grid','refresh')"
       title="Force-unmount this mount point">⏏ Unmount</button>
     <button class="btn btn-edit"
-      onclick="openMountModal('{{ m.name }}','{{ m.remote }}','{{ m.local }}','{{ m.mount_tool }}','{{ m.host_name }}','{{ m.path }}','{{ m.identity or '' }}')">✎ Edit</button>
+      onclick="openMountModal({{ m.name | tojson | forceescape }},{{ m.remote | tojson | forceescape }},{{ m.local | tojson | forceescape }},{{ m.mount_tool | tojson | forceescape }},{{ m.host_name | tojson | forceescape }},{{ m.path | tojson | forceescape }},{{ (m.identity or '') | tojson | forceescape }})">✎ Edit</button>
     <button class="btn btn-tool"
       hx-patch="/api/mounts/{{ m.name | urlencode }}/backend"
       hx-swap="none"
