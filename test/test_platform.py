@@ -4,6 +4,8 @@ import asyncio
 import os
 import sys
 import platform
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -273,3 +275,16 @@ def test_install_service_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(SystemExit) as exc_info:
         _cmd_install_service(SimpleNamespace())
     assert exc_info.value.code == 1
+
+
+def test_macos_installer_names_the_source_of_sshfs(tmp_path: Path) -> None:
+    """The Homebrew formula "sshfs" is for Linux only."""
+    (tmp_path / "dirname").symlink_to(shutil.which("dirname") or "")
+    script = Path(__file__).parent.parent / "install-macos.sh"
+    run = subprocess.run(
+        [shutil.which("bash") or "", str(script)], input="n\n", capture_output=True, text=True, timeout=30,
+        env={"PATH": str(tmp_path), "HOME": str(tmp_path)},
+    )
+    assert run.returncode == 1
+    assert "install macFUSE and the SSHFS package from https://macfuse.github.io" in run.stdout
+    assert [line for line in run.stdout.splitlines() if "brew" in line] == ["rsync: brew install rsync"]
