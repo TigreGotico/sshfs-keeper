@@ -255,14 +255,16 @@ def test_a_reload_applies_the_file_and_keeps_the_runtime_state(
     assert list(syncs.states) == ["s"]
 
 
-@pytest.mark.parametrize("content", [None, RELOAD_FILE.format(host="x") * 2], ids=["missing", "duplicate-names"])
+@pytest.mark.parametrize(
+    "content", [None, "", RELOAD_FILE.format(host="x") * 2], ids=["missing", "empty", "duplicate-names"],
+)
 def test_a_reload_without_a_valid_file_changes_nothing(
     reloaded: tuple[AppConfig, Monitor, SyncManager], content: str | None,
 ) -> None:
     config, monitor, syncs = reloaded
     assert config._path is not None
     config._path.unlink()
-    if content:
+    if content is not None:
         config._path.write_text(content)
     _do_reload(config, monitor, syncs)
     config.save()
@@ -578,3 +580,39 @@ def test_syncs_prints_the_jobs_of_a_real_daemon(tmp_path: Path) -> None:
         )
     assert (listed.returncode, listed.stderr) == (0, "")
     assert listed.stdout.splitlines()[2].split() == ["job", "idle", "0", "0", "\u2014"]
+
+
+def test_a_restored_sync_job_does_not_run(tmp_path: Path) -> None:
+    """The sync could delete files at its target."""
+    folder = tmp_path / ".config" / "sshfs-keeper"
+    folder.mkdir(parents=True)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    (folder / "config.bak").write_text(
+        f'[api]\nport = {port}\n[[sync]]\nname = "job"\nsource = "/a"\ntarget = "/b"\n'
+    )
+    rsync = tmp_path / "bin" / "rsync"
+    rsync.parent.mkdir()
+    rsync.write_text(f'#!/bin/sh\ntouch "{tmp_path}/ran"\n')
+    rsync.chmod(0o755)
+    daemon = subprocess.Popen(
+        [sys.executable, "-m", "sshfs_keeper.main", "start"], cwd=tmp_path, stderr=subprocess.PIPE, text=True,
+        env={**os.environ, "HOME": str(tmp_path), "PATH": f"{rsync.parent}:{os.environ['PATH']}"},
+    )
+    try:
+        url = f"http://127.0.0.1:{port}/api/syncs"
+
+        def job() -> dict[str, object]:
+            try:
+                return httpx.get(url).json()["syncs"][0]
+            except httpx.ConnectError:
+                return {}
+
+        _wait_until(lambda: bool(job()))
+        time.sleep(1)  # an enabled job runs in the first step of the scheduler
+        assert (job()["enabled"], (tmp_path / "ran").exists()) == (False, False)
+    finally:
+        daemon.terminate()
+        _, log = daemon.communicate(timeout=20)
+    assert "sync 'job': disabled" in log

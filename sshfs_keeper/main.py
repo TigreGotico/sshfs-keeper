@@ -18,7 +18,7 @@ import psutil
 import uvicorn
 
 from sshfs_keeper.access import warn_if_exposed
-from sshfs_keeper.config import AppConfig, CONFIG_DIR
+from sshfs_keeper.config import AppConfig, CONFIG_DIR, read_tables
 from sshfs_keeper.monitor import Monitor, MountState
 from sshfs_keeper.sync import SyncManager, SyncState
 from sshfs_keeper.transfer import TransferManager
@@ -226,7 +226,7 @@ def _do_reload(config: AppConfig, monitor: Monitor, sync_manager: SyncManager) -
 
     The file wins over the running config. A mount or job that exists on both sides
     keeps its runtime state, so retry counts and backoff are preserved. Nothing
-    changes when the file is missing or not valid.
+    changes when the file is missing, empty or not valid.
 
     Args:
         config: Currently running :class:`~sshfs_keeper.config.AppConfig` (mutated in-place).
@@ -234,12 +234,11 @@ def _do_reload(config: AppConfig, monitor: Monitor, sync_manager: SyncManager) -
         sync_manager: Running :class:`~sshfs_keeper.sync.SyncManager` (states dict mutated in-place).
     """
     log = logging.getLogger(__name__)
-    if config._path and not config._path.exists():
-        log.warning("Config reload failed: %s does not exist", config._path)
-        return
     try:
-        # no restore: the user may have just removed the last mount from the file
-        fresh = AppConfig.load(config._path, restore=False)
+        if config._path and not read_tables(config._path):
+            log.warning("Config reload failed: %s is missing or empty", config._path)
+            return
+        fresh = AppConfig.load(config._path)
     except Exception as exc:
         log.warning("Config reload failed: %s", exc)
         return
@@ -282,6 +281,7 @@ def _cmd_start(args: argparse.Namespace) -> None:
     Args:
         args: Parsed CLI arguments.
     """
+    _setup_logging("WARNING")  # for the messages of load()
     config = AppConfig.load(args.config)
     if args.check_interval is not None:
         config.daemon.check_interval = args.check_interval

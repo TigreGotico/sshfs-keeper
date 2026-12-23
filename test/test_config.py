@@ -419,38 +419,75 @@ interval = 3600
 
 BACKUP = """
 [api]
-api_key = "from-backup"
-port = 1111
+host = "0.0.0.0"
+api_key = "old-key"
+
+[[host]]
+name = "h"
+hostname = "h"
+user = "u"
 
 [[mount]]
 name = "nas"
 remote = "u@h:/p"
 local = "/mnt/nas"
+host_name = "h"
+path = "/p"
 
 [[sync]]
-name = "s"
+name = "job"
 source = "/a"
 target = "/b"
 """
 
 
 @pytest.mark.parametrize("name", ["config.bak", "config.toml.bak"])
-@pytest.mark.parametrize("wiped", ["", "[daemon]\ncheck_interval = 7\n"], ids=["empty", "no-mounts"])
-def test_load_restores_a_file_without_mounts(tmp_path: Path, name: str, wiped: str) -> None:
+@pytest.mark.parametrize("content", [None, "", "# only a comment\n"], ids=["missing", "empty", "comment"])
+def test_a_missing_or_empty_file_is_restored_with_disabled_sync_jobs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str, content: str | None,
+) -> None:
     path = tmp_path / "config.toml"
-    path.write_text(wiped)
-    (tmp_path / name).write_text(BACKUP)
+    if content is not None:
+        path.write_text(content)
+    backup = tmp_path / name
+    backup.write_text(BACKUP)
 
-    loaded = AppConfig.load(path)
-    on_disk = tomllib.loads(path.read_text())
-    for mounts in ([m.name for m in loaded.mounts], [m["name"] for m in on_disk["mount"]]):
-        assert mounts == ["nas"]
-    assert (loaded.api.api_key, on_disk["api"]["api_key"]) == ("from-backup", "from-backup")
-    assert loaded.daemon.check_interval == on_disk["daemon"]["check_interval"] == (7 if wiped else 30)
+    AppConfig.load(path)
+    log = caplog.text
+    on_disk = AppConfig.load(path)  # reads the file that the restore wrote
+    assert [(m.name, m.enabled) for m in on_disk.mounts] == [("nas", True)]
+    assert [(s.name, s.enabled) for s in on_disk.syncs] == [("job", False)]
+    assert (on_disk.api.host, on_disk.api.api_key, [h.name for h in on_disk.hosts]) == ("0.0.0.0", "old-key", ["h"])
+    for item in ("mount 'nas'", "sync 'job': disabled", "host 'h'", "0.0.0.0:8765, with a key"):
+        assert item in log
+    assert backup.read_text() == BACKUP
     assert path.stat().st_mode & 0o777 == 0o600
 
 
-def test_load_restores_the_backup_that_save_writes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("content", ["[daemon]\ncheck_interval = 7\n", "[api]\nport = 2222\n"])
+def test_a_file_with_a_table_takes_nothing_from_the_backup(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, content: str,
+) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(content)
+    (tmp_path / "config.bak").write_text(BACKUP)
+    loaded = AppConfig.load(path)
+    assert (loaded.mounts, loaded.syncs, loaded.hosts) == ([], [], [])
+    assert (loaded.api.host, loaded.api.api_key) == ("127.0.0.1", None)
+    assert path.read_text() == content
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+        f"Config at {path} has no mounts. Its backup {tmp_path / 'config.bak'} holds 1."
+    ]
+
+
+def test_the_default_file_is_restored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("sshfs_keeper.config.CONFIG_SEARCH_PATHS", [tmp_path / "config.toml", tmp_path / "x" / "config.toml"])
+    (tmp_path / "config.bak").write_text(BACKUP)
+    assert [m.name for m in AppConfig.load().mounts] == ["nas"]
+    assert (tmp_path / "config.toml").exists()
+
+
+def test_the_backup_that_save_writes_is_restored(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     cfg = AppConfig(mounts=[MountConfig(name="nas", remote="u@h:/p", local="/mnt/nas")], _path=path)
     cfg.save()
@@ -459,29 +496,27 @@ def test_load_restores_the_backup_that_save_writes(tmp_path: Path) -> None:
     assert [m.name for m in AppConfig.load(path).mounts] == ["nas"]
 
 
-def test_a_table_of_the_file_wins_over_the_backup(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "bad",
+    ["not toml !!!", '[[mount]]\nname = "x"\nunknown = 1\n', '[[mount]]\nname = "x"\nremote = ""\nlocal = "/x"\n'],
+    ids=["toml", "field", "value"],
+)
+def test_a_bad_backup_is_not_restored(tmp_path: Path, bad: str) -> None:
     path = tmp_path / "config.toml"
-    path.write_text('[api]\nport = 2222\n[[sync]]\nname = "kept"\nsource = "/c"\ntarget = "/d"\n')
-    (tmp_path / "config.bak").write_text(BACKUP)
-    loaded = AppConfig.load(path)
-    assert ([m.name for m in loaded.mounts], [s.name for s in loaded.syncs]) == (["nas"], ["kept"])
-    assert (loaded.api.port, loaded.api.api_key) == (2222, None)
-
-
-@pytest.mark.parametrize("bad", ["not toml !!!", '[[mount]]\nname = "x"\nunknown = 1\n'])
-def test_a_bad_backup_does_not_stop_the_load(tmp_path: Path, bad: str) -> None:
-    path = tmp_path / "config.toml"
-    path.write_text("[api]\nport = 2222\n")
+    path.write_text("")
     (tmp_path / "config.bak").write_text(bad)
-    loaded = AppConfig.load(path)
-    assert (loaded.mounts, loaded.api.port) == ([], 2222)
-
-
-def test_no_mounts_keeps_the_file_without_mounts(tmp_path: Path) -> None:
-    path = tmp_path / "config.toml"
-    path.write_text("no_mounts = true\n")
-    (tmp_path / "config.bak").write_text(BACKUP)
     assert AppConfig.load(path).mounts == []
+    (tmp_path / "config.toml.bak").write_text(BACKUP)
+    assert [m.name for m in AppConfig.load(path).mounts] == ["nas"]
+
+
+def test_a_broken_file_is_an_error(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text("[api\n")
+    (tmp_path / "config.bak").write_text(BACKUP)
+    with pytest.raises(tomllib.TOMLDecodeError):
+        AppConfig.load(path)
+    assert path.read_text() == "[api\n"
 
 
 def test_save_refuses_to_drop_the_mounts_of_the_file(tmp_path: Path) -> None:
