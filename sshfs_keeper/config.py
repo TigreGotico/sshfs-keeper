@@ -1,16 +1,11 @@
 """Configuration loading and models."""
 
 import ipaddress
-import sys
 import logging
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:
-    import tomli as tomllib  # type: ignore[no-redef]
 
 log = logging.getLogger(__name__)
 
