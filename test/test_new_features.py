@@ -1,6 +1,7 @@
 """Tests for new features: notifications, metrics, SSE, CLI helpers, mount usage."""
 
 import asyncio
+import os
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -163,25 +164,25 @@ async def test_version_endpoint(client: AsyncClient) -> None:
 # Mount usage in snapshot
 # ------------------------------------------------------------------
 
-def test_snapshot_includes_usage_when_healthy() -> None:
+async def test_snapshot_includes_usage_when_healthy() -> None:
     m = _make_monitor()
     state = m.states["nas"]
     state.status = MountStatus.HEALTHY
 
     fake_usage = {"total_gb": 100.0, "used_gb": 40.0, "free_gb": 60.0, "percent_used": 40.0}
     with patch("sshfs_keeper.monitor.mnt.get_usage", return_value=fake_usage):
-        snap = m.get_snapshot()
+        snap = await m.get_snapshot()
 
     assert snap[0]["usage"] == fake_usage
 
 
-def test_snapshot_usage_none_when_not_healthy() -> None:
+async def test_snapshot_usage_none_when_not_healthy() -> None:
     m = _make_monitor()
     state = m.states["nas"]
     state.status = MountStatus.ERROR
 
     with patch("sshfs_keeper.monitor.mnt.get_usage", return_value=None) as mock_usage:
-        snap = m.get_snapshot()
+        snap = await m.get_snapshot()
 
     mock_usage.assert_not_called()  # get_usage only called for HEALTHY mounts
     assert snap[0]["usage"] is None
@@ -191,29 +192,21 @@ def test_snapshot_usage_none_when_not_healthy() -> None:
 # mount.get_usage
 # ------------------------------------------------------------------
 
-def test_get_usage_returns_dict() -> None:
-    from sshfs_keeper.mount import get_usage
-    from types import SimpleNamespace
-
-    # 1 TB total (262144 blocks × 4 MiB), 40% free
-    fake_stat = SimpleNamespace(f_blocks=262144, f_frsize=4 * 1024 * 1024, f_bavail=104858)
-
-    with patch("sshfs_keeper.mount.os.statvfs", return_value=fake_stat):
-        result = get_usage("/mnt/nas")
-
-    assert result is not None
-    assert result["total_gb"] > 0
-    assert result["free_gb"] < result["total_gb"]
-    assert 0 <= result["percent_used"] <= 100
-
-
-def test_get_usage_returns_none_on_error() -> None:
+async def test_get_usage_agrees_with_the_filesystem(tmp_path: Path) -> None:
     from sshfs_keeper.mount import get_usage
 
-    with patch("sshfs_keeper.mount.os.statvfs", side_effect=OSError("stale")):
-        result = get_usage("/mnt/nas")
+    usage = await get_usage(str(tmp_path))
+    st = os.statvfs(tmp_path)
+    assert usage is not None
+    assert usage["total_gb"] == round(st.f_blocks * st.f_frsize / 1024 ** 3, 2)
+    assert usage["free_gb"] == pytest.approx(st.f_bavail * st.f_frsize / 1024 ** 3, abs=1)
+    assert 0 <= usage["percent_used"] <= 100
 
-    assert result is None
+
+async def test_get_usage_is_none_without_an_answer(tmp_path: Path) -> None:
+    from sshfs_keeper.mount import get_usage
+
+    assert await get_usage(str(tmp_path / "missing")) is None
 
 
 # ------------------------------------------------------------------
@@ -235,7 +228,7 @@ async def test_sync_captures_output() -> None:
     )
 
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     assert len(state.last_output) > 0
     assert any("files transferred" in line for line in state.last_output)
@@ -256,7 +249,7 @@ async def test_sync_fail_count_increments() -> None:
     mock_proc = _make_proc_mock(returncode=1, stdout=b"", stderr=b"some error")
 
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     assert state.fail_count == 1
 
@@ -277,7 +270,7 @@ async def test_sync_fail_count_resets_on_success() -> None:
     )
 
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     assert state.fail_count == 0
 
@@ -299,7 +292,7 @@ async def test_sync_backoff_applied_after_max_retries() -> None:
 
     before = _time.time()
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     # fail_count is now 3 >= max_retries=3, backoff = 60 * 2^0 = 60
     assert state._next_run < before + 3600  # less than full interval
@@ -322,7 +315,7 @@ async def test_sync_normal_interval_when_below_max_retries() -> None:
 
     before = _time.time()
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     # fail_count=1 < max_retries=3: use interval
     assert state._next_run >= before + 3590
@@ -552,13 +545,13 @@ async def test_mount_duration_recorded() -> None:
     assert m.states["t"].mount_duration_seconds >= 0
 
 
-def test_snapshot_includes_duration() -> None:
+async def test_snapshot_includes_duration() -> None:
     from sshfs_keeper.monitor import MountState
     m = _make_monitor()
     m.states["nas"].mount_duration_seconds = 1.23
     m.states["nas"].status = MountStatus.UNMOUNTED  # not healthy so no usage call
 
-    snap = m.get_snapshot()
+    snap = await m.get_snapshot()
     assert snap[0]["mount_duration_seconds"] == 1.23
 
 
@@ -710,7 +703,7 @@ async def test_mount_point_that_cannot_be_created_is_an_error(tmp_path: Path, to
     monitor = Monitor(AppConfig(daemon=DaemonConfig(remount_delay=0), mounts=[cfg]))
 
     with patch("asyncio.create_subprocess_exec", new=AsyncMock()) as run:
-        await monitor._check_all()
+        await asyncio.gather(*map(monitor._check_one, monitor.states.values()))
 
     run.assert_not_called()
     assert monitor.states["nas"].status == MountStatus.ERROR
@@ -727,7 +720,7 @@ def test_cmd_syncs_prints_table(capsys) -> None:
     from types import SimpleNamespace
 
     fake_resp = MagicMock()
-    fake_resp.json.return_value = [
+    fake_resp.json.return_value = {"syncs": [
         {
             "name": "bak",
             "status": "ok",
@@ -736,7 +729,7 @@ def test_cmd_syncs_prints_table(capsys) -> None:
             "next_run_in": 120,
             "last_error": None,
         }
-    ]
+    ]}
     fake_resp.raise_for_status = MagicMock()
 
     with patch("httpx.get", return_value=fake_resp):
@@ -766,7 +759,7 @@ def test_cmd_syncs_no_jobs(capsys) -> None:
     from types import SimpleNamespace
 
     fake_resp = MagicMock()
-    fake_resp.json.return_value = []
+    fake_resp.json.return_value = {"syncs": []}
     fake_resp.raise_for_status = MagicMock()
 
     with patch("httpx.get", return_value=fake_resp):

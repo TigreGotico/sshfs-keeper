@@ -18,9 +18,14 @@ command -v rsync     &>/dev/null || missing+=("rsync")
 
 if [[ ${#missing[@]} -gt 0 ]]; then
     echo "Missing dependencies: ${missing[*]}"
-    echo "Install with: brew install macfuse ${missing[*]}"
-    echo "macFUSE also requires approving a kernel extension:"
-    echo "  System Settings → Privacy & Security → allow macFUSE"
+    if [[ " ${missing[*]} " == *" sshfs "* ]]; then
+        echo "sshfs: install macFUSE and the SSHFS package from https://macfuse.github.io"
+        echo "macFUSE also requires approving a kernel extension:"
+        echo "  System Settings → Privacy & Security → allow macFUSE"
+    fi
+    if [[ " ${missing[*]} " == *" rsync "* ]]; then
+        echo "rsync: brew install rsync"
+    fi
     echo ""
     read -rp "Continue anyway? [y/N] " ans
     [[ "$ans" =~ ^[Yy]$ ]] || exit 1

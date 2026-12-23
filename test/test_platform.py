@@ -4,6 +4,8 @@ import asyncio
 import os
 import sys
 import platform
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -186,8 +188,7 @@ def test_build_lsyncd_cmd_local_to_local(tmp_path: Path) -> None:
     sc = SyncConfig(name="j", source="/src", target="/dst", sync_tool="lsyncd")
     cmd, tmp_file = _build_lsyncd_cmd(sc)
     try:
-        assert cmd[0] == "lsyncd"
-        assert "--oneshot" in cmd
+        assert cmd == ["lsyncd", "-nodaemon", "-onepass", tmp_file]
         assert Path(tmp_file).exists()
         content = Path(tmp_file).read_text()
         assert "default.rsync" in content
@@ -218,7 +219,7 @@ async def test_sync_lsyncd_job_runs() -> None:
     mock_proc = _make_proc_mock(returncode=0, stdout=b"", stderr=b"")
 
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     assert state.status.value == "ok"
 
@@ -274,3 +275,16 @@ def test_install_service_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(SystemExit) as exc_info:
         _cmd_install_service(SimpleNamespace())
     assert exc_info.value.code == 1
+
+
+def test_macos_installer_names_the_source_of_sshfs(tmp_path: Path) -> None:
+    """The Homebrew formula "sshfs" is for Linux only."""
+    (tmp_path / "dirname").symlink_to(shutil.which("dirname") or "")
+    script = Path(__file__).parent.parent / "install-macos.sh"
+    run = subprocess.run(
+        [shutil.which("bash") or "", str(script)], input="n\n", capture_output=True, text=True, timeout=30,
+        env={"PATH": str(tmp_path), "HOME": str(tmp_path)},
+    )
+    assert run.returncode == 1
+    assert "install macFUSE and the SSHFS package from https://macfuse.github.io" in run.stdout
+    assert [line for line in run.stdout.splitlines() if "brew" in line] == ["rsync: brew install rsync"]

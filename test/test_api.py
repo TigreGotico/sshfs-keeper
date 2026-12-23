@@ -246,3 +246,16 @@ async def test_switch_backend_not_found(client: AsyncClient) -> None:
     async with client as c:
         r = await c.patch("/api/mounts/ghost/backend")
     assert r.status_code == 404
+
+
+async def test_a_deleted_last_mount_stays_deleted(tmp_path: Path) -> None:
+    """The backup still holds the mount, and the next start must not bring it back."""
+    cfg = AppConfig(mounts=[MountConfig(name="nas", remote="u@h:/p", local="/mnt/nas")], _path=tmp_path / "config.toml")
+    cfg.save()
+    api_module.setup(Monitor(cfg), cfg)
+    async with AsyncClient(transport=ASGITransport(app=api_module.app), base_url="http://localhost") as c:
+        assert (await c.delete("/api/mounts/nas")).status_code == 200
+        assert AppConfig.load(cfg._path).mounts == []
+        assert (await c.put("/api/settings", json={"check_interval": 99})).status_code == 200
+    loaded = AppConfig.load(cfg._path)
+    assert (loaded.mounts, loaded.daemon.check_interval) == ([], 99)

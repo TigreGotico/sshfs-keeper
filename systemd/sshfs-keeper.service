@@ -9,7 +9,9 @@ Type=simple
 ExecStart=%h/.local/bin/sshfs-keeper
 Restart=on-failure
 RestartSec=10
-TimeoutStopSec=15
+# Keep the sshfs and rclone mounts when the service stops. The daemon ends its other children.
+KillMode=process
+TimeoutStopSec=30
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=sshfs-keeper

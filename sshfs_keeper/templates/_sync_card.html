@@ -23,7 +23,8 @@
       </div>
     </div>
     {% else %}
-    {% if s.next_run_in is not none and s.next_run_in > 0 %}<div class="row"><span class="lbl">Next run</span><span class="val" style="font-family:inherit">in {{ s.next_run_in|int }}s</span></div>{% endif %}
+    {% if s.waiting %}<div class="row"><span class="lbl">Next run</span><span class="val" style="font-family:inherit">waits for a job that uses the same files</span></div>
+    {% elif s.next_run_in is not none and s.next_run_in > 0 %}<div class="row"><span class="lbl">Next run</span><span class="val" style="font-family:inherit">in {{ s.next_run_in|int }}s</span></div>{% endif %}
     {% endif %}
     {% if s.last_error %}<div class="err-msg">✖ {{ s.last_error }}</div>{% endif %}
   </div>

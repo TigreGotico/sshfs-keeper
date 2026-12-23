@@ -69,10 +69,11 @@ def test_start_warns_when_exposed_without_key(
     path.write_text(f"[api]\n{api}\n")
     started = []
 
-    async def fake_run(config: AppConfig) -> None:
+    async def fake_run(config: AppConfig, _sockets: list) -> None:
         started.append(config)
 
     monkeypatch.setattr(main_module, "_run", fake_run)
+    monkeypatch.setattr(main_module, "_listen", lambda _host, _port: [])
     monkeypatch.setattr(main_module, "_setup_logging", lambda *a: None)
     monkeypatch.setattr(main_module, "_write_pid", lambda: None)
     monkeypatch.setattr(main_module, "_remove_pid", lambda: None)

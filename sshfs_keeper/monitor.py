@@ -9,6 +9,7 @@ from typing import Any, Callable, Optional
 
 from sshfs_keeper.config import AppConfig, MountConfig
 from sshfs_keeper import mount as mnt
+from sshfs_keeper.process import Tasks
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +47,7 @@ class Monitor:
         }
         self._running = False
         self._task: Optional[asyncio.Task] = None  # type: ignore[type-arg]
+        self._checks = Tasks()
         self._event_listeners: list[Callable[[dict[str, Any]], None]] = []
         """Registered SSE listeners; each receives a dict event payload."""
 
@@ -68,6 +70,7 @@ class Monitor:
                 await self._task
             except asyncio.CancelledError:
                 pass
+        await self._checks.stop()
         log.info("Monitor stopped")
 
     def add_event_listener(self, listener: "Callable[[dict[str, Any]], None]") -> None:
@@ -99,14 +102,15 @@ class Monitor:
         state.retry_count = 0
         return await self._remount(state)
 
-    def get_snapshot(self) -> list[dict]:  # type: ignore[type-arg]
+    async def get_snapshot(self) -> list[dict]:  # type: ignore[type-arg]
         """Return a JSON-serialisable snapshot of all mount states."""
+        states = list(self.states.values())
+        healthy = [s for s in states if s.status == MountStatus.HEALTHY]
+        answers = await asyncio.gather(*[mnt.get_usage(s.config.local) for s in healthy])
+        usages = {s.config.name: usage for s, usage in zip(healthy, answers)}
         now = time.time()
         out = []
-        for state in self.states.values():
-            usage = None
-            if state.status == MountStatus.HEALTHY:
-                usage = mnt.get_usage(state.config.local)
+        for state in states:
             out.append(
                 {
                     "name": state.config.name,
@@ -125,7 +129,7 @@ class Monitor:
                     "mount_count": state.mount_count,
                     "backoff_remaining": max(0.0, state.backoff_until - now),
                     "mount_duration_seconds": state.mount_duration_seconds,
-                    "usage": usage,
+                    "usage": usages.get(state.config.name),
                 }
             )
         return out
@@ -136,12 +140,9 @@ class Monitor:
 
     async def _loop(self) -> None:
         while self._running:
-            await self._check_all()
+            for state in self.states.values():
+                self._checks.start(self._check_one, state)  # a slow host does not delay the other mounts
             await asyncio.sleep(self._cfg.daemon.check_interval)
-
-    async def _check_all(self) -> None:
-        tasks = [self._check_one(state) for state in self.states.values()]
-        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _check_one(self, state: MountState) -> None:
         cfg = state.config
@@ -159,8 +160,14 @@ class Monitor:
             return
 
         prev_status = state.status
-        healthy = await mnt.is_healthy(cfg)
+        try:
+            healthy = await mnt.is_healthy(cfg)
+        except mnt.ProbeError as exc:  # says nothing about the mount
+            log.warning("[%s] %s", cfg.name, exc)
+            state.last_error = str(exc)
+            return
         if healthy:
+            state.last_error = None
             state.status = MountStatus.HEALTHY
             state.retry_count = 0
             state.backoff_until = 0.0
