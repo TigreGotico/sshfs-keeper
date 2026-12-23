@@ -168,14 +168,13 @@ curl -s -X POST $BASE/api/syncs/JOBNAME/disable
 curl -s -X DELETE $BASE/api/syncs/JOBNAME
 ```
 
-**Sync status values:** `idle` `running` `ok` `failed` `disabled`
+**Sync status values:** `idle` `running` `ok` `failed`. A disabled job keeps its last status: read `enabled`. `waiting` is true while the job waits for a job that uses the same files.
 
 ---
 
 ## Daemon settings
 
 ```bash
-# Read current settings (embedded in /api/status response under daemon key)
 # Update settings (all fields optional):
 curl -s -X PUT $BASE/api/settings \
   -H 'Content-Type: application/json' \

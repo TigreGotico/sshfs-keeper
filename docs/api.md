@@ -3,7 +3,7 @@
 covers: each HTTP route, what it does and whether it needs the API key
 source: sshfs_keeper/api.py, sshfs_keeper/access.py, sshfs_keeper/metrics.py
 generated: no
-verify: HOME=$(mktemp -d) python3 -W ignore -c 'import re,sys;from sshfs_keeper import api,access;from sshfs_keeper.config import AppConfig as A;from sshfs_keeper.monitor import Monitor;from starlette.testclient import TestClient as T;t=open("docs/api.md").read();o,k=t.split("\n## Routes that need the key");P=lambda s:set(re.findall("^\| `([A-Z]+)` \| `([^`?]+)",s,re.M));r={(m,x.path) for x in api.app.routes for m in getattr(x,"methods",None) or [] if m!="HEAD" and "/fragments/" not in x.path};c=A();api.setup(Monitor(c),c);v=T(api.app,base_url="http://localhost").get("/api/version").text;n=re.findall("^\| `(\w+)` \| (.*?) \| (.*?) \|$",t.split("\n## Request bodies")[1],re.M);W=lambda s:set(re.findall("`(\w+)`",s));q=[getattr(api,m).model_fields for m,_,_ in n];sys.exit(P(o)|P(k)!=r or {p for _,p in P(o)}!=access.OPEN_PATHS or v+"\n" not in t or len(n)!=6 or any((W(a),W(b))!=({f for f in q[i] if q[i][f].is_required()},{f for f in q[i] if not q[i][f].is_required()}) for i,(_,a,b) in enumerate(n)))'
+verify: HOME=$(mktemp -d) python3 -W ignore -c 'import re,sys,json;from sshfs_keeper import api,access,monitor as MO,sync as SY,transfer as TR;from sshfs_keeper.config import AppConfig as A,MountConfig as MC,SyncConfig as SC;from starlette.testclient import TestClient as T;t=open("docs/api.md").read().split("--"+">",1)[1];o,k=t.split("\n## Routes that need the key");P=lambda s:set(re.findall("^\\| `([A-Z]+)` \\| `([^`?]+)",s,re.M));R=[x for x in api.app.routes if getattr(x,"methods",None)];r={(m,x.path) for x in R for m in x.methods if m!="HEAD" and "/fragments/" not in x.path};c=A(mounts=[MC("nas","h:/x","/x")]);c.api.api_key="k";mo=MO.Monitor(c);st=mo.states["nas"];sy=SY.SyncManager({"s":SY.SyncState(config=SC("s","/a","/b"))});api.setup(mo,c,sy);cu=re.findall("^curl (.*)$",t,re.M);H=[dict([(re.search("-H \"([\\w-]+): [$]KEY\"",u)[1],"k")]) for u in cu];U=[("POST" if "-X POST" in u else "GET",re.search("8765(/\\S*)",u)[1]) for u in cu];b1=len(cu)!=2 or any(not any(m in x.methods and x.path_regex.match(p) for x in R) for m,p in U);q=T(api.app,base_url="http://localhost");v=q.get(U[0][1],headers=H[0]);b2=v.status_code!=200 or v.text+"\n" not in t or H[0]!=H[1] or q.get("/api/version").status_code!=401;n=re.findall("^\\| `(\\w+Payload)` \\| (.*?) \\| (.*?) \\|$",t,re.M);W=lambda s:set(re.findall("`(\\w+)`",s));f=[getattr(api,m).model_fields for m,_,_ in n];b3=len(n)!=6 or any((W(a),W(b))!=({x for x in f[i] if f[i][x].is_required()},{x for x in f[i] if not f[i][x].is_required()}) for i,(_,a,b) in enumerate(n));sv={a:W(b) for a,b in re.findall("^\\| (Mount|Sync job|Transfer) \\| ((?:`\\w+`(?:, )?)+) \\|$",t,re.M)};b4=sv!={"Mount":{x.value for x in MO.MountStatus},"Sync job":{x.value for x in SY.SyncStatus},"Transfer":{x.value for x in TR.TransferStatus}};E=[];mo.add_event_listener(E.append);st.status=MO.MountStatus.HEALTHY;mo._emit("mount_healthy",st);ev=re.search("event: (\\w+)\ndata: (.*)",t);dd=json.loads(ev[2]);b5=ev[1]!=dd["event"] or list(dd)!=list(E[0]) or any(dd[x]!=E[0][x] for x in ("event","mount","status"));st.status=MO.MountStatus.ERROR;K={"X-API-Key":"k"};ms=q.get("/api/status",headers=K).json();ss=q.get("/api/syncs",headers=K).json();F=lambda o:{x for a,b in re.findall("^\\| "+o+" \\| ((?:`\\w+`(?:, )?)+) \\| [^`\\n].*\\|$",t,re.M) for x in W(a)};cf=lambda C:set(C.__dataclass_fields__);fm=set(re.findall("`(\\w+)`"," ".join(re.findall("^\\| Mount \\| (`[^|]*) \\| [A-Z`].*[.] \\|$",t,re.M))));fs=set(re.findall("`(\\w+)`"," ".join(re.findall("^\\| Sync job \\| (`[^|]*) \\| [A-Z`].*[.] \\|$",t,re.M))));b6=set(ms)!={"mounts","timestamp"} or set(ss)!={"syncs"} or fm!=set(ms["mounts"][0])-cf(MC) or fs!=set(ss["syncs"][0])-cf(SC);B=[P(o)|P(k)!=r,{p for _,p in P(o)}!=access.OPEN_PATHS,b1,b2,b3,b4,b5,b6];sys.exit(repr(B) if any(B) else 0)'
 see: security.md
 -->
 
@@ -64,9 +64,9 @@ These routes answer without the key.
 | Method | Path | Effect |
 | :--- | :--- | :--- |
 | `GET` | `/api/version` | Version. |
-| `GET` | `/api/status` | State of each mount. |
+| `GET` | `/api/status` | [State](#state-of-mounts-and-jobs) of each mount. |
 | `GET` | `/api/events` | [Server-sent events](#events) for mount changes. |
-| `GET` | `/api/syncs` | State of each sync job. |
+| `GET` | `/api/syncs` | [State](#state-of-mounts-and-jobs) of each sync job. |
 | `GET` | `/api/syncs/{name}/log` | Last 50 output lines of a job. |
 | `GET` | `/api/transfers` | One-time transfers. |
 | `GET` | `/api/transfers/{tid}/log` | Last 200 output lines of a transfer. |
@@ -78,7 +78,7 @@ These routes answer without the key.
 | `GET` | `/api/logs?lines=` | Recent daemon log lines: 200 by default, 500 at most. |
 | `POST` | `/api/mounts` | Add a mount. |
 | `PUT` | `/api/mounts/{name}` | Change or rename a mount. |
-| `DELETE` | `/api/mounts/{name}` | Remove a mount. It stays mounted. See [the last mount](configuration.md#file-location). |
+| `DELETE` | `/api/mounts/{name}` | Remove a mount. It stays mounted. |
 | `POST` | `/api/mounts/{name}/remount` | Mount again and reset the backoff. |
 | `POST` | `/api/mounts/{name}/unmount` | Force an unmount. |
 | `POST` | `/api/mounts/{name}/enable` | Enable. |
@@ -94,7 +94,7 @@ These routes answer without the key.
 | `POST` | `/api/syncs` | Add a sync job. |
 | `PUT` | `/api/syncs/{name}` | Change or rename a job. |
 | `DELETE` | `/api/syncs/{name}` | Remove a job. |
-| `POST` | `/api/syncs/{name}/trigger` | Run a job at the next cycle of the scheduler. |
+| `POST` | `/api/syncs/{name}/trigger` | Make a job due. It starts in 5 seconds, or after a job that uses the same files. |
 | `POST` | `/api/syncs/{name}/enable` | Enable a job. |
 | `POST` | `/api/syncs/{name}/disable` | Disable a job. |
 | `POST` | `/api/transfers` | Start a transfer. `protocol` is `rsync_ssh`, `scp`, `rclone` or `local`. |
@@ -126,8 +126,49 @@ An optional field that you leave out goes back to its default. `PUT /api/setting
 | Object | Values of `status` |
 | :--- | :--- |
 | Mount | `healthy`, `unmounted`, `stale`, `mounting`, `disabled`, `error` |
-| Sync job | `idle`, `running`, `ok`, `failed`, `disabled` |
+| Sync job | `idle`, `running`, `ok`, `failed` |
 | Transfer | `pending`, `running`, `done`, `failed`, `cancelled`, `interrupted` |
+
+A disabled sync job keeps its last status. Read `enabled`.
+
+## State of mounts and jobs
+
+`/api/status` returns `{"mounts": [...], "timestamp": ...}`, and `/api/syncs` returns `{"syncs": [...]}`.
+Each object holds its configuration and these fields. Times are Unix timestamps in seconds.
+
+| Object | Field | Content |
+| :--- | :--- | :--- |
+| Mount | `status` | See [status values](#status-values). |
+| Mount | `last_check`, `last_mounted` | Time of the last check and of the last mount. |
+| Mount | `last_error` | The reason of the last failure, or `null`. |
+| Mount | `retry_count`, `mount_count` | Failures in a row, and mounts since the start. |
+| Mount | `backoff_remaining` | Seconds until the next attempt. |
+| Mount | `mount_duration_seconds` | Duration of the last mount. |
+| Mount | `usage` | `total_gb`, `used_gb`, `free_gb` and `percent_used`. It is `null` for a mount that is not healthy or does not answer. The dashboard shows it as a bar. |
+| Sync job | `status` | See [status values](#status-values). |
+| Sync job | `waiting` | `true` while the job is due and waits for [a job that uses the same files](configuration.md#jobs-that-use-the-same-files). |
+| Sync job | `next_run_in` | Seconds until the next run. It is `null` for a disabled job. |
+| Sync job | `last_run`, `last_duration`, `started_at` | Start and duration of the last run, and the start of the run in progress. |
+| Sync job | `last_error` | How many targets failed, or `null`. The log of the job has the output. |
+| Sync job | `run_count`, `fail_count` | Runs since the start, and failures in a row. |
+| Sync job | `bytes_sent`, `files_transferred` | Result of the last run. |
+| Sync job | `last_progress`, `progress_pct` | Last progress line, and its percentage. |
+
+## Errors
+
+An error returns `{"detail": ...}`.
+
+| Status | Reason |
+| :--- | :--- |
+| 400 | The key file or the transfer protocol is not valid. |
+| 401 | The key is missing or wrong. |
+| 403 | The `Host` or the `Origin` is not accepted, or the daemon user cannot read the directory. |
+| 404 | No object has that name, or the path does not exist. |
+| 409 | The name exists already, or a mount or a job still uses the host. |
+| 422 | The body has a missing or wrong field. |
+
+A `PUT` on a mount or a job that answers 409 still changes the other fields. See [issue #9](https://github.com/TigreGotico/sshfs-keeper/issues/9).
+A browse of a directory on a mount that does not answer blocks the daemon until the mount answers. See [issue #13](https://github.com/TigreGotico/sshfs-keeper/issues/13).
 
 ## Events
 

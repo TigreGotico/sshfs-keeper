@@ -23,7 +23,9 @@ The package needs Python 3.11 or later. It is not on PyPI. Install it from a clo
 uv tool install .
 ```
 
-Mounts need the `sshfs` or `rclone` program. Sync jobs need `rsync`, `lsyncd` or `rclone`.
+After a change of the source, install it again with `uv tool install --force . --no-cache`.
+
+Mounts need the `sshfs` or `rclone` program. Sync jobs need `rsync`, `rclone`, or `lsyncd` 2.3.0 or later.
 Transfers with `scp` need an OpenSSH client that has `scp -s` (8.7 or later).
 
 ## Quickstart
