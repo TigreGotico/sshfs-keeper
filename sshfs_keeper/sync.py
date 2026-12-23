@@ -429,7 +429,7 @@ class SyncManager:
                     cfg.name, backoff, state.fail_count,
                 )
             else:
-                state._next_run = time.time() + cfg.interval
+                state._next_run = time.time() + state.config.interval
 
     async def _sync_single_target(self, state: SyncState, target_cfg: "SyncConfig", start: float, idx: int, total: int, lock: int) -> tuple[int, int] | None:  # type: ignore[name-defined]
         """Sync to a single target. Returns (bytes_sent, files_transferred) or None on failure."""

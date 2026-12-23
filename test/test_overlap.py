@@ -179,6 +179,16 @@ async def test_a_change_does_not_apply_to_a_running_job(tmp_path: Path, log: Pat
     assert (manager.states["1"].status.value, _names(Path(c))) == ("ok", FILES)
 
 
+async def test_an_interval_set_during_a_run_counts_from_its_end(tmp_path: Path, log: Path, run: Callable) -> None:
+    job = SyncConfig("1", _folder(tmp_path / "a"), f"{tmp_path}/b/", interval=86400)
+    manager = await run(job)
+    await _ticks_until(log.read_text)
+    job.interval = 60
+    Path(f"{log}.go").touch()
+    await _ticks_until(lambda: _runs(manager) == [1])
+    assert 50 < manager.states["1"]._next_run - time.time() <= 60
+
+
 async def test_a_sync_that_outlives_a_killed_daemon_still_counts(tmp_path: Path, log: Path, run: Callable) -> None:
     a, b, c = _folder(tmp_path / "a"), f"{tmp_path}/b/", _folder(tmp_path / "c")
     code = """
