@@ -2,6 +2,7 @@
 
 import asyncio
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from sshfs_keeper import mount as mount_module
 from sshfs_keeper import process as process_module
 from sshfs_keeper.config import AppConfig, DaemonConfig, MountConfig
 from sshfs_keeper.main import _cmd_install_service
-from sshfs_keeper.monitor import Monitor
+from sshfs_keeper.monitor import Monitor, MountStatus
 from sshfs_keeper.sync import SyncConfig, SyncManager, SyncState
 
 # Records its PID and the PID of its child, then runs until the child ends.
@@ -125,6 +126,22 @@ def test_a_blocked_probe_does_not_delay_the_exit(monkeypatch: pytest.MonkeyPatch
         threading.Thread(target=run, args=(mount_module._probe_path,), daemon=True).start()
         assert ended.wait(10)
         assert result == [False]
+    finally:
+        release.set()
+
+
+async def test_a_blocked_usage_read_does_not_block_the_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The dashboard reads the usage. A blocked loop does not see the SIGTERM of systemd."""
+    release = threading.Event()
+    monkeypatch.setattr(mount_module, "PROBE_TIMEOUT", 0.2)
+    monkeypatch.setattr(mount_module.os, "statvfs", lambda _path: release.wait(3))
+    monitor = _monitor(tmp_path)
+    monitor.states["m"].status = MountStatus.HEALTHY
+    try:
+        start = time.monotonic()
+        [snapshot] = await monitor.get_snapshot()
+        assert time.monotonic() - start < 2
+        assert snapshot["usage"] is None
     finally:
         release.set()
 

@@ -246,7 +246,7 @@ async def dashboard(request: Request) -> HTMLResponse:
         request,
         "dashboard.html",
         {
-            "mounts": monitor.get_snapshot(),
+            "mounts": await monitor.get_snapshot(),
             "syncs": sm.get_snapshot() if sm else [],
             "daemon": cfg.daemon,
             "notifications": cfg.notifications,
@@ -312,7 +312,7 @@ async def sse_events(request: Request) -> StreamingResponse:
 @app.get("/api/status")
 async def api_status() -> dict:  # type: ignore[type-arg]
     monitor = _get_monitor()
-    return {"mounts": monitor.get_snapshot(), "timestamp": time.time()}
+    return {"mounts": await monitor.get_snapshot(), "timestamp": time.time()}
 
 
 
@@ -347,7 +347,7 @@ async def fragment_mounts(request: Request) -> HTMLResponse:
     return templates.TemplateResponse(
         request,
         "_mount_cards.html",
-        {"mounts": monitor.get_snapshot(), "now": time.time(), "keys": _list_keys()},
+        {"mounts": await monitor.get_snapshot(), "now": time.time(), "keys": _list_keys()},
     )
 
 
@@ -373,7 +373,7 @@ async def fragment_mount_card(name: str, request: Request) -> HTMLResponse:
     state = monitor.states.get(name)
     if state is None:
         raise HTTPException(status_code=404, detail=f"Mount '{name}' not found")
-    snapshot = monitor.get_snapshot()
+    snapshot = await monitor.get_snapshot()
     m = next((s for s in snapshot if s["name"] == name), None)
     if m is None:
         raise HTTPException(status_code=404, detail=f"Mount '{name}' not found")

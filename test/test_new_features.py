@@ -163,25 +163,25 @@ async def test_version_endpoint(client: AsyncClient) -> None:
 # Mount usage in snapshot
 # ------------------------------------------------------------------
 
-def test_snapshot_includes_usage_when_healthy() -> None:
+async def test_snapshot_includes_usage_when_healthy() -> None:
     m = _make_monitor()
     state = m.states["nas"]
     state.status = MountStatus.HEALTHY
 
     fake_usage = {"total_gb": 100.0, "used_gb": 40.0, "free_gb": 60.0, "percent_used": 40.0}
     with patch("sshfs_keeper.monitor.mnt.get_usage", return_value=fake_usage):
-        snap = m.get_snapshot()
+        snap = await m.get_snapshot()
 
     assert snap[0]["usage"] == fake_usage
 
 
-def test_snapshot_usage_none_when_not_healthy() -> None:
+async def test_snapshot_usage_none_when_not_healthy() -> None:
     m = _make_monitor()
     state = m.states["nas"]
     state.status = MountStatus.ERROR
 
     with patch("sshfs_keeper.monitor.mnt.get_usage", return_value=None) as mock_usage:
-        snap = m.get_snapshot()
+        snap = await m.get_snapshot()
 
     mock_usage.assert_not_called()  # get_usage only called for HEALTHY mounts
     assert snap[0]["usage"] is None
@@ -552,13 +552,13 @@ async def test_mount_duration_recorded() -> None:
     assert m.states["t"].mount_duration_seconds >= 0
 
 
-def test_snapshot_includes_duration() -> None:
+async def test_snapshot_includes_duration() -> None:
     from sshfs_keeper.monitor import MountState
     m = _make_monitor()
     m.states["nas"].mount_duration_seconds = 1.23
     m.states["nas"].status = MountStatus.UNMOUNTED  # not healthy so no usage call
 
-    snap = m.get_snapshot()
+    snap = await m.get_snapshot()
     assert snap[0]["mount_duration_seconds"] == 1.23
 
 

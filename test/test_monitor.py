@@ -112,10 +112,10 @@ async def test_trigger_remount_resets_backoff():
     assert state.backoff_until == 0.0
 
 
-def test_get_snapshot_structure():
+async def test_get_snapshot_structure():
     cfg = _make_config(_mount("a"), _mount("b"))
     monitor = Monitor(cfg)
-    snap = monitor.get_snapshot()
+    snap = await monitor.get_snapshot()
     assert len(snap) == 2
     keys = {"name", "remote", "local", "enabled", "status", "last_check", "mount_count", "backoff_remaining"}
     for item in snap:

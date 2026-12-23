@@ -7,14 +7,17 @@ import os
 import platform
 import subprocess
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Optional
+from typing import Optional, TypeVar
 
 from sshfs_keeper.args import check_operand, quote_fuse_option, quote_rclone
 from sshfs_keeper.config import MountConfig
 from sshfs_keeper.process import child_process
 
 log = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 PROBE_TIMEOUT = 10
 IS_MACOS = platform.system() == "Darwin"
@@ -93,33 +96,42 @@ def _parse_mounts_macos() -> set[str]:
     return mounted
 
 
-async def _probe_path(path: str) -> bool:
-    """Return True if *path* is accessible (non-stale) within PROBE_TIMEOUT.
+async def _call(function: Callable[[str], _T], path: str) -> Optional[_T]:
+    """Return ``function(path)`` from a thread, or None after an OSError or PROBE_TIMEOUT.
 
-    A stale mount can block statvfs for ever. The daemon thread keeps it from
-    blocking the exit of the daemon, which an executor thread does.
+    A stale mount can block statvfs for ever. A daemon thread keeps that from
+    blocking the event loop and the exit, which an executor thread does.
     """
     loop = asyncio.get_running_loop()
-    answer: asyncio.Future[bool] = loop.create_future()
+    answer: asyncio.Future[Optional[_T]] = loop.create_future()
 
-    def set_answer(ok: bool) -> None:
+    def set_answer(result: Optional[_T]) -> None:
         if not answer.done():
-            answer.set_result(ok)
+            answer.set_result(result)
 
-    def probe() -> None:
+    def run() -> None:
         try:
-            os.statvfs(path)
-            ok = True
+            result = function(path)
         except OSError:
-            ok = False
+            result = None
         with contextlib.suppress(RuntimeError):  # the loop has closed
-            loop.call_soon_threadsafe(set_answer, ok)
+            loop.call_soon_threadsafe(set_answer, result)
 
-    threading.Thread(target=probe, name=f"probe-{path}", daemon=True).start()
+    threading.Thread(target=run, name=f"probe-{path}", daemon=True).start()
     try:
         return await asyncio.wait_for(answer, timeout=PROBE_TIMEOUT)
     except asyncio.TimeoutError:
-        return False
+        return None
+
+
+async def _probe_path(path: str) -> bool:
+    """Return True if *path* is accessible (non-stale) within PROBE_TIMEOUT."""
+    return await _call(os.statvfs, path) is not None
+
+
+async def read_usage(path: str) -> Optional[dict[str, float]]:
+    """Return :func:`get_usage` of *path*, or None when the mount does not answer within PROBE_TIMEOUT."""
+    return await _call(get_usage, path)
 
 
 async def is_healthy(cfg: MountConfig) -> bool:

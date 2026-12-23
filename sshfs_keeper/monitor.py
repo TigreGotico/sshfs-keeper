@@ -99,14 +99,15 @@ class Monitor:
         state.retry_count = 0
         return await self._remount(state)
 
-    def get_snapshot(self) -> list[dict]:  # type: ignore[type-arg]
+    async def get_snapshot(self) -> list[dict]:  # type: ignore[type-arg]
         """Return a JSON-serialisable snapshot of all mount states."""
+        states = list(self.states.values())
+        healthy = [s for s in states if s.status == MountStatus.HEALTHY]
+        answers = await asyncio.gather(*[mnt.read_usage(s.config.local) for s in healthy])
+        usages = {s.config.name: usage for s, usage in zip(healthy, answers)}
         now = time.time()
         out = []
-        for state in self.states.values():
-            usage = None
-            if state.status == MountStatus.HEALTHY:
-                usage = mnt.get_usage(state.config.local)
+        for state in states:
             out.append(
                 {
                     "name": state.config.name,
@@ -125,7 +126,7 @@ class Monitor:
                     "mount_count": state.mount_count,
                     "backoff_remaining": max(0.0, state.backoff_until - now),
                     "mount_duration_seconds": state.mount_duration_seconds,
-                    "usage": usage,
+                    "usage": usages.get(state.config.name),
                 }
             )
         return out
