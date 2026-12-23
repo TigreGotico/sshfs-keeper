@@ -183,6 +183,7 @@ async def _run(config: AppConfig) -> None:
     server.should_exit = True
     await transfer_manager.stop()
     await server_task
+    await transfer_manager.stop()  # a request can start a transfer until the server ends
     await monitor.stop()
     await sync_manager.stop()
 

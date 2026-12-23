@@ -268,8 +268,9 @@ async def test_stop_interrupts_a_transfer_at_any_point(
     manager = TransferManager(persist_path=path)
     tid = await manager.start(TransferRequest(protocol="local", source="/s", dest="/d"))
     if loop_steps is None:
-        while not rsync_pids.read_text():
-            await asyncio.sleep(0.01)
+        async with asyncio.timeout(20):
+            while not rsync_pids.read_text():
+                await asyncio.sleep(0.01)
     for _ in range(loop_steps or 0):
         await asyncio.sleep(0)
     await asyncio.wait_for(manager.stop(), timeout=20)
@@ -313,8 +314,9 @@ async def _start_first_run(manager: TransferManager, directory: Path, on_term: s
     tool = directory / "rsync"
     tool.write_text(TWO_RUNS.format(dir=directory, on_term=on_term))
     tid = await manager.start(TransferRequest(protocol="local", source="/s", dest="/d"))
-    while not (directory / "ready").exists():
-        await asyncio.sleep(0.01)
+    async with asyncio.timeout(20):
+        while not (directory / "ready").exists():
+            await asyncio.sleep(0.01)
     return tid
 
 
