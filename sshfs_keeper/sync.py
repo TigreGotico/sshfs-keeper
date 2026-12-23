@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from sshfs_keeper.args import check_operand, quote_lua, quote_rsh
+from sshfs_keeper.process import child_process
 
 if TYPE_CHECKING:
     from sshfs_keeper.config import DaemonConfig
@@ -418,74 +419,68 @@ class SyncManager:
             else:
                 cmd, _tmp = _build_rsync_cmd(target_cfg), None
 
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            if idx == 0:
-                state.started_at = start
-            state.last_progress = ""
-            state.progress_pct = None
-            state.last_output = []
-            stdout_lines: list[str] = []
-            stderr_lines: list[str] = []
+            async with child_process(*cmd) as proc:
+                if idx == 0:
+                    state.started_at = start
+                state.last_progress = ""
+                state.progress_pct = None
+                state.last_output = []
+                stdout_lines: list[str] = []
+                stderr_lines: list[str] = []
 
-            async def _drain(stream: asyncio.StreamReader, dest: list[str]) -> None:
-                """Read stream chunks, split on \\n and \\r, update progress live."""
-                buf = b""
-                while True:
-                    chunk = await stream.read(4096)
-                    if not chunk:
-                        break
-                    buf += chunk
-                    while b"\n" in buf or b"\r" in buf:
-                        idx_n = buf.find(b"\n")
-                        idx_r = buf.find(b"\r")
-                        if idx_n == -1:
-                            idx_pos = idx_r
-                        elif idx_r == -1:
-                            idx_pos = idx_n
-                        else:
-                            idx_pos = min(idx_n, idx_r)
-                        line = buf[:idx_pos].decode(errors="replace").strip()
-                        buf = buf[idx_pos + 1:]
-                        if not line:
-                            continue
+                async def _drain(stream: asyncio.StreamReader, dest: list[str]) -> None:
+                    """Read stream chunks, split on \\n and \\r, update progress live."""
+                    buf = b""
+                    while True:
+                        chunk = await stream.read(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        while b"\n" in buf or b"\r" in buf:
+                            idx_n = buf.find(b"\n")
+                            idx_r = buf.find(b"\r")
+                            if idx_n == -1:
+                                idx_pos = idx_r
+                            elif idx_r == -1:
+                                idx_pos = idx_n
+                            else:
+                                idx_pos = min(idx_n, idx_r)
+                            line = buf[:idx_pos].decode(errors="replace").strip()
+                            buf = buf[idx_pos + 1:]
+                            if not line:
+                                continue
+                            dest.append(line)
+                            state.last_output.append(line)
+                            if len(state.last_output) > _MAX_OUTPUT_LINES:
+                                state.last_output.pop(0)
+                            if "%" in line or "xfr#" in line or "Transferred" in line:
+                                state.last_progress = line
+                                pct_m = re.search(r"(\d+)%", line)
+                                if pct_m:
+                                    state.progress_pct = int(pct_m.group(1))
+                    if buf.strip():
+                        line = buf.decode(errors="replace").strip()
                         dest.append(line)
                         state.last_output.append(line)
                         if len(state.last_output) > _MAX_OUTPUT_LINES:
                             state.last_output.pop(0)
-                        if "%" in line or "xfr#" in line or "Transferred" in line:
-                            state.last_progress = line
-                            pct_m = re.search(r"(\d+)%", line)
-                            if pct_m:
-                                state.progress_pct = int(pct_m.group(1))
-                if buf.strip():
-                    line = buf.decode(errors="replace").strip()
-                    dest.append(line)
-                    state.last_output.append(line)
-                    if len(state.last_output) > _MAX_OUTPUT_LINES:
-                        state.last_output.pop(0)
 
-            assert proc.stdout is not None
-            assert proc.stderr is not None
-            await asyncio.wait_for(
-                asyncio.gather(_drain(proc.stdout, stdout_lines), _drain(proc.stderr, stderr_lines)),
-                timeout=3600,
-            )
-            await proc.wait()
+                assert proc.stdout is not None
+                assert proc.stderr is not None
+                async with asyncio.timeout(3600):
+                    await asyncio.gather(_drain(proc.stdout, stdout_lines), _drain(proc.stderr, stderr_lines))
+                    await proc.wait()
 
-            if proc.returncode in _SOFT_EXIT_CODES:
-                combined_stdout = "\n".join(stdout_lines)
-                parser = _parse_rclone_stats if target_cfg.sync_tool == "rclone" else _parse_stats
-                bytes_sent, files_xfr = parser(combined_stdout)
-                log.info("[sync:%s] target %d/%d done — %s file(s)", target_cfg.name, idx + 1, total, files_xfr or 0)
-                return (bytes_sent or 0, files_xfr or 0)
-            else:
-                last_err = stderr_lines[-1] if stderr_lines else f"exit {proc.returncode}"
-                log.warning("[sync:%s] target %d/%d failed (exit %d): %s", target_cfg.name, idx + 1, total, proc.returncode, last_err)
-                return None
+                if proc.returncode in _SOFT_EXIT_CODES:
+                    combined_stdout = "\n".join(stdout_lines)
+                    parser = _parse_rclone_stats if target_cfg.sync_tool == "rclone" else _parse_stats
+                    bytes_sent, files_xfr = parser(combined_stdout)
+                    log.info("[sync:%s] target %d/%d done — %s file(s)", target_cfg.name, idx + 1, total, files_xfr or 0)
+                    return (bytes_sent or 0, files_xfr or 0)
+                else:
+                    last_err = stderr_lines[-1] if stderr_lines else f"exit {proc.returncode}"
+                    log.warning("[sync:%s] target %d/%d failed (exit %d): %s", target_cfg.name, idx + 1, total, proc.returncode, last_err)
+                    return None
 
         except asyncio.TimeoutError:
             log.warning("[sync:%s] target %d/%d timed out after 1h", target_cfg.name, idx + 1, total)

@@ -182,11 +182,9 @@ async def _run(config: AppConfig) -> None:
 
     reload_task.cancel()
     server.should_exit = True
-    await transfer_manager.stop()
+    await asyncio.gather(transfer_manager.stop(), sync_manager.stop(), monitor.stop())
     await server_task
     await transfer_manager.stop()  # a request can start a transfer until the server ends
-    await monitor.stop()
-    await sync_manager.stop()
 
 
 def _do_reload(config: AppConfig, monitor: Monitor) -> None:
@@ -437,6 +435,9 @@ def _cmd_install_service(args: argparse.Namespace) -> None:
             f"ExecStart={exe} start\n"
             "Restart=on-failure\n"
             "RestartSec=10\n"
+            "# Keep the sshfs and rclone mounts when the service stops. The daemon ends its other children.\n"
+            "KillMode=process\n"
+            "TimeoutStopSec=30\n"
             "\n"
             "[Install]\n"
             "WantedBy=default.target\n"

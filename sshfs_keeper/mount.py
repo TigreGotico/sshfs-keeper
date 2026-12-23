@@ -1,15 +1,18 @@
 """Mount/unmount/health-check operations for SSHFS mounts."""
 
 import asyncio
+import contextlib
 import logging
 import os
 import platform
 import subprocess
+import threading
 from pathlib import Path
 from typing import Optional
 
 from sshfs_keeper.args import check_operand, quote_fuse_option, quote_rclone
 from sshfs_keeper.config import MountConfig
+from sshfs_keeper.process import child_process
 
 log = logging.getLogger(__name__)
 
@@ -91,15 +94,31 @@ def _parse_mounts_macos() -> set[str]:
 
 
 async def _probe_path(path: str) -> bool:
-    """Return True if *path* is accessible (non-stale) within PROBE_TIMEOUT."""
-    loop = asyncio.get_event_loop()
+    """Return True if *path* is accessible (non-stale) within PROBE_TIMEOUT.
+
+    A stale mount can block statvfs for ever. The daemon thread keeps it from
+    blocking the exit of the daemon, which an executor thread does.
+    """
+    loop = asyncio.get_running_loop()
+    answer: asyncio.Future[bool] = loop.create_future()
+
+    def set_answer(ok: bool) -> None:
+        if not answer.done():
+            answer.set_result(ok)
+
+    def probe() -> None:
+        try:
+            os.statvfs(path)
+            ok = True
+        except OSError:
+            ok = False
+        with contextlib.suppress(RuntimeError):  # the loop has closed
+            loop.call_soon_threadsafe(set_answer, ok)
+
+    threading.Thread(target=probe, name=f"probe-{path}", daemon=True).start()
     try:
-        await asyncio.wait_for(
-            loop.run_in_executor(None, os.statvfs, path),
-            timeout=PROBE_TIMEOUT,
-        )
-        return True
-    except (OSError, asyncio.TimeoutError):
+        return await asyncio.wait_for(answer, timeout=PROBE_TIMEOUT)
+    except asyncio.TimeoutError:
         return False
 
 
@@ -238,12 +257,8 @@ async def _mount_sshfs(cfg: MountConfig) -> tuple[bool, Optional[str]]:
 
     log.info("[%s] Mounting (sshfs): %s", cfg.name, " ".join(cmd))
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+        async with child_process(*cmd) as proc, asyncio.timeout(30):
+            _, stderr = await proc.communicate()
         if proc.returncode != 0:
             err = stderr.decode().strip() or f"sshfs exited {proc.returncode}"
             log.warning("[%s] sshfs failed: %s", cfg.name, err)
@@ -286,12 +301,8 @@ async def _mount_rclone(cfg: MountConfig) -> tuple[bool, Optional[str]]:
 
     log.info("[%s] Mounting (rclone): %s", cfg.name, " ".join(cmd))
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+        async with child_process(*cmd) as proc, asyncio.timeout(30):
+            _, stderr = await proc.communicate()
         if proc.returncode != 0:
             raw = stderr.decode().strip()
             # Provide actionable hints for common rclone failures
