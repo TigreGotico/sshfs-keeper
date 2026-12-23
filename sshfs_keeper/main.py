@@ -2,19 +2,24 @@
 
 import argparse
 import asyncio
+import errno
 import logging
 import logging.handlers
 import os
+import re
 import signal
+import socket
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
+import psutil
 import uvicorn
 
 from sshfs_keeper.access import warn_if_exposed
-from sshfs_keeper.config import AppConfig, CONFIG_DIR
-from sshfs_keeper.monitor import Monitor
+from sshfs_keeper.config import AppConfig, CONFIG_DIR, find_file, read_tables
+from sshfs_keeper.monitor import Monitor, MountState
 from sshfs_keeper.sync import SyncManager, SyncState
 from sshfs_keeper.transfer import TransferManager
 from sshfs_keeper import api as api_module
@@ -104,11 +109,9 @@ def _write_pid() -> None:
 
 
 def _remove_pid() -> None:
-    """Remove :data:`_PID_FILE` if it exists."""
-    try:
-        _PID_FILE.unlink()
-    except FileNotFoundError:
-        pass
+    """Remove :data:`_PID_FILE` when it names this process."""
+    if _read_daemon_pid() == os.getpid():
+        _PID_FILE.unlink(missing_ok=True)
 
 
 def _read_daemon_pid() -> Optional[int]:
@@ -123,11 +126,42 @@ def _read_daemon_pid() -> Optional[int]:
         return None
 
 
-async def _run(config: AppConfig) -> None:
+def _running_daemon() -> Optional[int]:
+    """Return the PID of the daemon that :data:`_PID_FILE` names, when it is alive."""
+    pid = _read_daemon_pid()
+    try:
+        command = " ".join(psutil.Process(pid).cmdline()) if pid else ""
+    except psutil.Error:
+        return None
+    return pid if re.search("sshfs[-_]keeper", command) else None  # else another program got the PID
+
+
+def _listen(host: str, port: int) -> list[socket.socket]:
+    """Open the API port on each address of *host*. Raises OSError when that is not possible."""
+    sockets: list[socket.socket] = []
+    unavailable: Optional[OSError] = None
+    infos = socket.getaddrinfo(host or None, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)
+    for family, address in dict.fromkeys((info[0], info[4]) for info in infos):
+        try:
+            sockets.append(socket.create_server(address, family=family, backlog=2048))
+        except OSError as exc:
+            if exc.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                unavailable = exc  # "localhost" can name ::1 on a machine without IPv6
+                continue
+            for sock in sockets:
+                sock.close()
+            raise
+    if unavailable and not sockets:
+        raise unavailable
+    return sockets
+
+
+async def _run(config: AppConfig, sockets: list[socket.socket]) -> None:
     """Run the full daemon: monitor + sync manager + API server.
 
     Args:
         config: Loaded application configuration.
+        sockets: Listening sockets for the API server.
     """
     monitor = Monitor(config)
     sync_states = {s.name: SyncState(config=s) for s in config.syncs}
@@ -164,7 +198,7 @@ async def _run(config: AppConfig) -> None:
         timeout_graceful_shutdown=3,  # an open dashboard holds an event stream that never ends
     )
     server = uvicorn.Server(server_config)
-    server_task = asyncio.create_task(server.serve(), name="uvicorn")
+    server_task = asyncio.create_task(server.serve(sockets=sockets), name="uvicorn")
 
     log = logging.getLogger(__name__)
 
@@ -173,7 +207,7 @@ async def _run(config: AppConfig) -> None:
             await asyncio.sleep(0.5)
             if reload_event.is_set():
                 reload_event.clear()
-                _do_reload(config, monitor)
+                _do_reload(config, monitor, sync_manager)
 
     reload_task = asyncio.create_task(_reload_watcher(), name="reload-watcher")
 
@@ -182,53 +216,66 @@ async def _run(config: AppConfig) -> None:
 
     reload_task.cancel()
     server.should_exit = True
-    await transfer_manager.stop()
+    await asyncio.gather(transfer_manager.stop(), sync_manager.stop(), monitor.stop())
     await server_task
     await transfer_manager.stop()  # a request can start a transfer until the server ends
-    await monitor.stop()
-    await sync_manager.stop()
 
 
-def _do_reload(config: AppConfig, monitor: Monitor) -> None:
-    """Re-read config from disk and update the monitor's mount states in-place.
+def _do_reload(config: AppConfig, monitor: Monitor, sync_manager: SyncManager) -> None:
+    """Re-read config from disk and update the running mounts and sync jobs in-place.
 
-    New mounts are added; removed mounts are deleted; existing mounts retain
-    their runtime state so retry counts and backoff are preserved.
+    The file wins over the running config. A mount or job that exists on both sides
+    keeps its runtime state, so retry counts and backoff are preserved. Nothing
+    changes when the file is missing, empty or not valid.
 
     Args:
         config: Currently running :class:`~sshfs_keeper.config.AppConfig` (mutated in-place).
         monitor: Running :class:`~sshfs_keeper.monitor.Monitor` (states dict mutated in-place).
+        sync_manager: Running :class:`~sshfs_keeper.sync.SyncManager` (states dict mutated in-place).
     """
     log = logging.getLogger(__name__)
     try:
-        fresh = AppConfig.load(config._path)
+        path = config._path or find_file()
+        if not read_tables(path):
+            log.warning("Config reload failed: %s is missing or empty", path)
+            return
+        fresh = AppConfig.load(path)
     except Exception as exc:
         log.warning("Config reload failed: %s", exc)
         return
+    errors = fresh.validate()
+    if errors:
+        log.warning("Config reload failed: %s", "; ".join(errors))
+        return
 
-    # Update daemon settings
     config.daemon = fresh.daemon
     config.api = fresh.api
     config.notifications = fresh.notifications
-
-    # Add new mounts
-    fresh_names = {m.name for m in fresh.mounts}
-    existing_names = set(monitor.states.keys())
-    for mc in fresh.mounts:
-        if mc.name not in existing_names:
-            from sshfs_keeper.monitor import MountState
-            monitor.states[mc.name] = MountState(config=mc)
-            log.info("[reload] added mount '%s'", mc.name)
-
-    # Remove deleted mounts
-    for name in list(existing_names):
-        if name not in fresh_names:
-            del monitor.states[name]
-            log.info("[reload] removed mount '%s'", name)
-
+    config.hosts = fresh.hosts
     config.mounts = fresh.mounts
     config.syncs = fresh.syncs
+    _update_states("mount", monitor.states, config.mounts, MountState)
+    _update_states("sync", sync_manager.states, config.syncs, SyncState)
     log.info("Config reloaded from disk")
+
+
+def _update_states(kind: str, states: dict[str, Any], configs: list[Any], new_state: Callable[..., Any]) -> None:
+    """Make *states* hold one state for each of *configs*, with that same config object.
+
+    The API edits the config of a state and then saves the AppConfig, so both must share the object.
+    """
+    log = logging.getLogger(__name__)
+    old = dict(states)
+    states.clear()  # sync jobs run in the order of the file
+    for cfg in configs:
+        if cfg.name in old:
+            states[cfg.name] = old[cfg.name]
+            states[cfg.name].config = cfg
+        else:
+            states[cfg.name] = new_state(config=cfg)
+            log.info("[reload] added %s '%s'", kind, cfg.name)
+    for name in old.keys() - states.keys():
+        log.info("[reload] removed %s '%s'", kind, name)
 
 
 def _cmd_start(args: argparse.Namespace) -> None:
@@ -237,6 +284,7 @@ def _cmd_start(args: argparse.Namespace) -> None:
     Args:
         args: Parsed CLI arguments.
     """
+    _setup_logging("WARNING")  # for the messages of load()
     config = AppConfig.load(args.config)
     if args.check_interval is not None:
         config.daemon.check_interval = args.check_interval
@@ -255,6 +303,15 @@ def _cmd_start(args: argparse.Namespace) -> None:
             print(f"  • {e}", file=sys.stderr)
         sys.exit(1)
 
+    try:
+        sockets = _listen(config.api.host, config.api.port)
+    except OSError as exc:
+        print(f"Cannot listen on {config.api.host}:{config.api.port}: {exc.strerror}", file=sys.stderr)
+        pid = _running_daemon()
+        if pid:
+            print(f"An sshfs-keeper daemon already runs (PID {pid}).", file=sys.stderr)
+        sys.exit(1)
+
     log.info(
         "sshfs-keeper starting — %d mount(s), web UI on http://%s:%d",
         len(config.mounts),
@@ -265,7 +322,7 @@ def _cmd_start(args: argparse.Namespace) -> None:
 
     _write_pid()
     try:
-        asyncio.run(_run(config))
+        asyncio.run(_run(config, sockets))
     except KeyboardInterrupt:
         pass
     finally:
@@ -335,7 +392,7 @@ def _cmd_syncs(args: argparse.Namespace) -> None:
     try:
         resp = httpx.get(url, headers=headers, timeout=5)
         resp.raise_for_status()
-        syncs = resp.json()
+        syncs = resp.json()["syncs"]
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
@@ -437,6 +494,9 @@ def _cmd_install_service(args: argparse.Namespace) -> None:
             f"ExecStart={exe} start\n"
             "Restart=on-failure\n"
             "RestartSec=10\n"
+            "# Keep the sshfs and rclone mounts when the service stops. The daemon ends its other children.\n"
+            "KillMode=process\n"
+            "TimeoutStopSec=30\n"
             "\n"
             "[Install]\n"
             "WantedBy=default.target\n"

@@ -209,7 +209,19 @@ def test_lsyncd_config_holds_the_values_as_strings() -> None:
     cmd, path = _build_lsyncd_cmd(cfg)
     text = Path(path).read_text()
     Path(path).unlink()
-    assert cmd == ["lsyncd", "--oneshot", path]
+    assert cmd == ["lsyncd", "-nodaemon", "-onepass", path]
     assert '  source = "/a \\"b\\"\\\\",\n' in text
     assert '  host = "u@h",\n' in text
     assert '  targetdir = "/c\\"d",\n' in text
+
+
+def test_lsyncd_ssh_settings_have_the_types_that_lsyncd_reads() -> None:
+    """default-rsyncssh.lua walks ``options`` with pairs() and adds ``-i identityFile`` to the rsync --rsh string."""
+    cfg = SyncConfig(name="j", source="/a", target="u@h:/b", identity="/my 'k'")
+    _, path = _build_lsyncd_cmd(cfg)
+    text = Path(path).read_text()
+    Path(path).unlink()
+    assert (
+        '  ssh = {options = {BatchMode = "yes", StrictHostKeyChecking = "accept-new"},'
+        " identityFile = \"'/my ''k'''\"},\n"
+    ) in text

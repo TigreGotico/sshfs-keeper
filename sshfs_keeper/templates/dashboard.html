@@ -863,10 +863,10 @@
         <label>Sync tool</label>
         <select id="s-sync-tool" name="sync_tool">
           <option value="rsync">rsync — copies only changed files, very efficient (recommended)</option>
-          <option value="lsyncd">lsyncd — watches for file changes and syncs instantly (requires lsyncd)</option>
+          <option value="lsyncd">lsyncd — one pass at each run (requires lsyncd 2.3.0 or later)</option>
           <option value="rclone">rclone — for S3, Google Drive, Dropbox, or cloud storage</option>
         </select>
-        <span class="hint">rsync is the right choice for most situations. lsyncd reacts to changes in real time instead of waiting for the next scheduled run. rclone is needed for cloud storage.</span>
+        <span class="hint">rsync is the right choice for most situations. rclone is needed for cloud storage. lsyncd and rclone ignore the extra flags and delete files at the target that are not in the source.</span>
       </div>
       <div class="field">
         <label>Extra flags <span style="color:#94a3b8;font-weight:400">(optional)</span></label>

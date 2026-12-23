@@ -5,15 +5,22 @@ import logging
 import os
 import platform
 import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
 from sshfs_keeper.args import check_operand, quote_fuse_option, quote_rclone
 from sshfs_keeper.config import MountConfig
+from sshfs_keeper.process import child_process
 
 log = logging.getLogger(__name__)
 
 PROBE_TIMEOUT = 10
+"""Seconds that a mounted path may take to answer, after the program that asks it has started."""
+MOUNT_TIMEOUT = 120
+"""Seconds that a mount command may take."""
+UNMOUNT_TIMEOUT = 15
+SSH_ADD_TIMEOUT = 10
 IS_MACOS = platform.system() == "Darwin"
 
 
@@ -90,24 +97,62 @@ def _parse_mounts_macos() -> set[str]:
     return mounted
 
 
-async def _probe_path(path: str) -> bool:
-    """Return True if *path* is accessible (non-stale) within PROBE_TIMEOUT."""
-    loop = asyncio.get_event_loop()
+_PROBE = """
+import os, sys
+print('started', flush=True)
+try:
+    s = os.statvfs(sys.argv[1])
+    print(s.f_frsize, s.f_blocks, s.f_bavail)
+except OSError:
+    pass
+"""
+
+
+class ProbeError(Exception):
+    """The program that asks a mount for an answer did not run."""
+
+
+async def _statvfs(path: str) -> Optional[tuple[int, int, int]]:
+    """Return the block size, the total and the available blocks of *path*, or None when it does not answer.
+
+    A frozen mount can hold a thread in the kernel, where no signal ends it, and the
+    process of that thread cannot exit. So a child process makes the call.
+
+    Raises:
+        ProbeError: When the child process does not run, or does not start in time. That says nothing about the mount.
+    """
+    cmd = (sys.executable, "-I", "-S", "-c", _PROBE, path)
     try:
-        await asyncio.wait_for(
-            loop.run_in_executor(None, os.statvfs, path),
-            timeout=PROBE_TIMEOUT,
-        )
-        return True
-    except (OSError, asyncio.TimeoutError):
-        return False
+        async with child_process(*cmd, group=False, end_timeout=0) as proc:
+            assert proc.stdout is not None
+            try:
+                async with asyncio.timeout(PROBE_TIMEOUT):
+                    started = await proc.stdout.readline()
+            except TimeoutError:
+                raise ProbeError(f"the probe of {path} did not start in {PROBE_TIMEOUT}s") from None
+            async with asyncio.timeout(PROBE_TIMEOUT):
+                stdout, _ = await proc.communicate()
+    except TimeoutError:
+        return None
+    except OSError as exc:
+        raise ProbeError(f"cannot start the probe of {path}: {exc}") from exc
+    if proc.returncode != 0 or not started:
+        raise ProbeError(f"the probe of {path} ended with status {proc.returncode}")
+    if not stdout.strip():
+        return None
+    size, blocks, available = map(int, stdout.split())
+    return size, blocks, available
 
 
 async def is_healthy(cfg: MountConfig) -> bool:
-    """Return True if the mount is listed AND accessible."""
+    """Return True if the mount is listed AND accessible.
+
+    Raises:
+        ProbeError: When the check cannot run. A live mount must not be unmounted for that.
+    """
     if cfg.local not in _parse_proc_mounts():
         return False
-    return await _probe_path(cfg.local)
+    return await _statvfs(cfg.local) is not None
 
 
 async def unmount(cfg: MountConfig) -> bool:
@@ -126,7 +171,7 @@ async def unmount(cfg: MountConfig) -> bool:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=15)
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=UNMOUNT_TIMEOUT)
             if proc.returncode == 0:
                 return True
             log.debug("[%s] %s failed: %s", cfg.name, cmd[0], stderr.decode().strip())
@@ -137,7 +182,7 @@ async def unmount(cfg: MountConfig) -> bool:
     return False
 
 
-def get_usage(local_path: str) -> Optional[dict[str, float]]:
+async def get_usage(local_path: str) -> Optional[dict[str, float]]:
     """Return filesystem usage for *local_path* or ``None`` if unavailable.
 
     Args:
@@ -145,22 +190,26 @@ def get_usage(local_path: str) -> Optional[dict[str, float]]:
 
     Returns:
         Dict with keys ``total_gb``, ``used_gb``, ``free_gb``, ``percent_used``,
-        or ``None`` if ``os.statvfs`` raises.
+        or ``None`` if the mount does not answer within PROBE_TIMEOUT.
     """
     try:
-        st = os.statvfs(local_path)
-        total = st.f_blocks * st.f_frsize
-        free = st.f_bavail * st.f_frsize
-        used = total - free
-        gb = 1024 ** 3
-        return {
-            "total_gb": round(total / gb, 2),
-            "used_gb": round(used / gb, 2),
-            "free_gb": round(free / gb, 2),
-            "percent_used": round(used / total * 100, 1) if total else 0.0,
-        }
-    except OSError:
+        answer = await _statvfs(local_path)
+    except ProbeError as exc:
+        log.warning("%s", exc)
         return None
+    if answer is None:
+        return None
+    size, blocks, available = answer
+    total = blocks * size
+    free = available * size
+    used = total - free
+    gb = 1024 ** 3
+    return {
+        "total_gb": round(total / gb, 2),
+        "used_gb": round(used / gb, 2),
+        "free_gb": round(free / gb, 2),
+        "percent_used": round(used / total * 100, 1) if total else 0.0,
+    }
 
 
 def _ssh_remote_to_rclone(remote: str) -> str:
@@ -207,6 +256,8 @@ async def mount(cfg: MountConfig) -> tuple[bool, Optional[str]]:
 
 def _make_mount_point(cfg: MountConfig) -> Optional[str]:
     """Create the local folder of the mount. Returns an error message on failure."""
+    if cfg.local in _parse_proc_mounts():
+        return None  # the folder is there, and a frozen mount would block mkdir
     try:
         Path(cfg.local).mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -238,12 +289,8 @@ async def _mount_sshfs(cfg: MountConfig) -> tuple[bool, Optional[str]]:
 
     log.info("[%s] Mounting (sshfs): %s", cfg.name, " ".join(cmd))
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+        async with child_process(*cmd, group=False) as proc, asyncio.timeout(MOUNT_TIMEOUT):
+            _, stderr = await proc.communicate()
         if proc.returncode != 0:
             err = stderr.decode().strip() or f"sshfs exited {proc.returncode}"
             log.warning("[%s] sshfs failed: %s", cfg.name, err)
@@ -251,7 +298,7 @@ async def _mount_sshfs(cfg: MountConfig) -> tuple[bool, Optional[str]]:
         log.info("[%s] sshfs mount succeeded", cfg.name)
         return True, None
     except asyncio.TimeoutError:
-        err = "sshfs timed out after 30s"
+        err = f"sshfs timed out after {MOUNT_TIMEOUT}s"
         log.warning("[%s] %s", cfg.name, err)
         return False, err
     except FileNotFoundError:
@@ -286,12 +333,8 @@ async def _mount_rclone(cfg: MountConfig) -> tuple[bool, Optional[str]]:
 
     log.info("[%s] Mounting (rclone): %s", cfg.name, " ".join(cmd))
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
+        async with child_process(*cmd, group=False) as proc, asyncio.timeout(MOUNT_TIMEOUT):
+            _, stderr = await proc.communicate()
         if proc.returncode != 0:
             raw = stderr.decode().strip()
             # Provide actionable hints for common rclone failures
@@ -306,7 +349,7 @@ async def _mount_rclone(cfg: MountConfig) -> tuple[bool, Optional[str]]:
         log.info("[%s] rclone mount succeeded", cfg.name)
         return True, None
     except asyncio.TimeoutError:
-        err = "rclone timed out after 30s"
+        err = f"rclone timed out after {MOUNT_TIMEOUT}s"
         log.warning("[%s] %s", cfg.name, err)
         return False, err
     except FileNotFoundError:
@@ -331,7 +374,7 @@ async def _add_key_to_agent(identity: str, passphrase: str, mount_name: str) -> 
             stderr=asyncio.subprocess.PIPE,
         )
         _, stderr = await asyncio.wait_for(
-            proc.communicate(input=(passphrase + "\n").encode()), timeout=10
+            proc.communicate(input=(passphrase + "\n").encode()), timeout=SSH_ADD_TIMEOUT
         )
         if proc.returncode != 0:
             log.warning("[%s] ssh-add failed: %s", mount_name, stderr.decode().strip())
