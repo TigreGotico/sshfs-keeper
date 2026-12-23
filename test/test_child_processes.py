@@ -133,8 +133,13 @@ def test_a_blocked_probe_does_not_delay_the_exit(monkeypatch: pytest.MonkeyPatch
 async def test_a_blocked_usage_read_does_not_block_the_event_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The dashboard reads the usage. A blocked loop does not see the SIGTERM of systemd."""
     release = threading.Event()
+
+    def stale(_path: str) -> None:
+        release.wait(3)
+        raise OSError("stale")
+
     monkeypatch.setattr(mount_module, "PROBE_TIMEOUT", 0.2)
-    monkeypatch.setattr(mount_module.os, "statvfs", lambda _path: release.wait(3))
+    monkeypatch.setattr(mount_module.os, "statvfs", stale)
     monitor = _monitor(tmp_path)
     monitor.states["m"].status = MountStatus.HEALTHY
     try:
