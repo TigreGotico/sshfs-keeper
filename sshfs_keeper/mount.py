@@ -198,10 +198,22 @@ async def mount(cfg: MountConfig) -> tuple[bool, Optional[str]]:
     return await _mount_sshfs(cfg)
 
 
+def _make_mount_point(cfg: MountConfig) -> Optional[str]:
+    """Create the local folder of the mount. Returns an error message on failure."""
+    try:
+        Path(cfg.local).mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        err = f"cannot create mount point: {exc}"
+        log.warning("[%s] %s", cfg.name, err)
+        return err
+    return None
+
+
 async def _mount_sshfs(cfg: MountConfig) -> tuple[bool, Optional[str]]:
     """Mount via sshfs. Returns ``(success, error_or_None)``."""
-    local_path = Path(cfg.local)
-    local_path.mkdir(parents=True, exist_ok=True)
+    err = _make_mount_point(cfg)
+    if err:
+        return False, err
 
     cmd = ["sshfs", cfg.remote, cfg.local]
 
@@ -248,8 +260,9 @@ async def _mount_rclone(cfg: MountConfig) -> tuple[bool, Optional[str]]:
     automatically. The ``options`` field is ignored (rclone uses its own flags).
     Use ``rclone config`` to set per-remote options.
     """
-    local_path = Path(cfg.local)
-    local_path.mkdir(parents=True, exist_ok=True)
+    err = _make_mount_point(cfg)
+    if err:
+        return False, err
 
     rclone_remote = _ssh_remote_to_rclone(cfg.remote)
 
