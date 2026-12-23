@@ -36,7 +36,7 @@ from sshfs_keeper.main import (
     _cmd_unmount,
 )
 from sshfs_keeper.monitor import Monitor, MountState
-from sshfs_keeper.sync import SyncManager, SyncState
+from sshfs_keeper.sync import SyncConfig, SyncManager, SyncState
 
 
 # ------------------------------------------------------------------
@@ -270,6 +270,21 @@ def test_a_reload_without_a_valid_file_changes_nothing(
     config.save()
     assert _facts(config._path) == UNCHANGED
     assert (list(monitor.states), list(syncs.states)) == (["m"], ["s", "added"])
+
+
+def test_a_reload_restores_nothing_after_a_start_without_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    file = tmp_path / "config.toml"
+    monkeypatch.setattr("sshfs_keeper.config.CONFIG_SEARCH_PATHS", [file])
+    monkeypatch.setattr("sshfs_keeper.config.CONFIG_DIR", tmp_path)
+    config = AppConfig.load()
+    config.syncs.append(SyncConfig("s", "/a/", "/b/"))
+    config.save()
+    config.save()  # writes config.bak
+    file.write_text("")
+    _do_reload(config, Monitor(config), SyncManager({}))
+    assert file.read_text() == ""
 
 
 def test_a_reload_does_not_restore_a_removed_last_mount(tmp_path: Path) -> None:
