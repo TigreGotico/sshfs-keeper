@@ -264,14 +264,16 @@ def _update_states(kind: str, states: dict[str, Any], configs: list[Any], new_st
     The API edits the config of a state and then saves the AppConfig, so both must share the object.
     """
     log = logging.getLogger(__name__)
+    old = dict(states)
+    states.clear()  # sync jobs run in the order of the file
     for cfg in configs:
-        if cfg.name in states:
+        if cfg.name in old:
+            states[cfg.name] = old[cfg.name]
             states[cfg.name].config = cfg
         else:
             states[cfg.name] = new_state(config=cfg)
             log.info("[reload] added %s '%s'", kind, cfg.name)
-    for name in states.keys() - {cfg.name for cfg in configs}:
-        del states[name]
+    for name in old.keys() - states.keys():
         log.info("[reload] removed %s '%s'", kind, name)
 
 

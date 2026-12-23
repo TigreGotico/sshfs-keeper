@@ -160,8 +160,14 @@ class Monitor:
             return
 
         prev_status = state.status
-        healthy = await mnt.is_healthy(cfg)
+        try:
+            healthy = await mnt.is_healthy(cfg)
+        except mnt.ProbeError as exc:  # says nothing about the mount
+            log.warning("[%s] %s", cfg.name, exc)
+            state.last_error = str(exc)
+            return
         if healthy:
+            state.last_error = None
             state.status = MountStatus.HEALTHY
             state.retry_count = 0
             state.backoff_until = 0.0

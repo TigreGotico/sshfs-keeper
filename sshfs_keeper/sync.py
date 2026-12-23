@@ -1,20 +1,17 @@
 """Directory mirroring — runs rsync or lsyncd jobs on a per-job interval."""
 
 import asyncio
-import contextlib
-import hashlib
 import logging
 import re
 import tempfile
 import time
-from collections.abc import AsyncIterator, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from sshfs_keeper.args import check_operand, quote_lua, quote_rsh
-from sshfs_keeper.config import CONFIG_DIR
+from sshfs_keeper.overlap import Location, hold, in_use, location, overlap
 from sshfs_keeper.process import Tasks, child_process
 
 if TYPE_CHECKING:
@@ -74,7 +71,8 @@ class SyncState:
     started_at: Optional[float] = None
     """Unix timestamp when the current run started (``None`` when idle)."""
     _next_run: float = field(default=0.0, repr=False)
-    _lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    _due_since: Optional[float] = field(default=None, repr=False)
+    """Set while the job is due and waits for a job that uses the same files."""
 
 
 _REMOTE_RE = re.compile(r"^[^/][^:]*:")
@@ -247,36 +245,6 @@ def _parse_stats(output: str) -> tuple[Optional[int], Optional[int]]:
     return bytes_sent, files_transferred
 
 
-@contextlib.contextmanager
-def _pair_lock(source: str, target: str) -> Iterator[int]:
-    """Hold the lock of one source and target. Yields the file descriptor for the sync command.
-
-    The command inherits the lock, so it stays held when the daemon is killed and the command runs on.
-
-    Raises:
-        RuntimeError: When a sync of the same source and target runs.
-    """
-    import fcntl  # not on Windows, where install-service still imports this module
-
-    folder = CONFIG_DIR / "locks"
-    folder.mkdir(parents=True, exist_ok=True)
-    name = hashlib.sha256(f"{source}\0{target}".encode()).hexdigest()[:32]
-    with open(folder / name, "w") as fh:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("a sync of the same source and target still runs") from None
-        yield fh.fileno()
-
-
-@contextlib.asynccontextmanager
-async def _start(cfg: "SyncConfig", cmd: list[str]) -> AsyncIterator[asyncio.subprocess.Process]:  # type: ignore[name-defined]
-    """Run *cmd* while the lock of its source and target is held."""
-    with _pair_lock(cfg.source, cfg.target) as lock:
-        async with child_process(*cmd, group=True, pass_fds=(lock,)) as proc:
-            yield proc
-
-
 class SyncManager:
     """Runs rsync jobs on their configured intervals.
 
@@ -355,6 +323,7 @@ class SyncManager:
                 "last_progress": s.last_progress,
                 "progress_pct": s.progress_pct,
                 "started_at": s.started_at,
+                "waiting": s.config.enabled and s._due_since is not None,
             }
             for s in self.states.values()
         ]
@@ -363,17 +332,37 @@ class SyncManager:
 
     async def _loop(self) -> None:
         while self._running:
-            now = time.time()
-            for state in self.states.values():
-                if state.config.enabled and now >= state._next_run:
-                    self._jobs.start(self._run_job, state)  # a long job does not delay the others
+            try:
+                self._start_due_jobs()
+            except Exception:
+                log.exception("Cannot start the sync jobs")
             await asyncio.sleep(5)
 
-    async def _run_job(self, state: SyncState) -> None:
-        if state._lock.locked():
-            return  # already running
-        async with state._lock:
-            cfg = state.config
+    def _start_due_jobs(self) -> None:
+        """Start each due job that shares no files with a running job or with a job that waits longer.
+
+        A sync of a folder that another job still fills would delete files at its own target.
+        """
+        now = time.time()
+        due = [
+            state for state in self.states.values()
+            if state.config.enabled and now >= state._next_run and state not in self._jobs
+        ]
+        waits = {id(state): state._due_since or now for state in due}
+        busy = in_use() if due else []
+        for state in sorted(due, key=lambda state: waits[id(state)]):  # config order for jobs due together
+            cfg = replace(state.config)  # the API can edit the config during the run
+            locations = [location(path) for path in (cfg.source, cfg.target, *cfg.targets)]
+            if not overlap(locations, busy):
+                state._due_since = None
+                self._jobs.start(self._run_job, state, cfg, locations)
+            elif state._due_since is None:
+                state._due_since = now
+                log.info("[sync:%s] waits for a job that uses the same files", cfg.name)
+            busy += locations
+
+    async def _run_job(self, state: SyncState, cfg: SyncConfig, locations: list[Location]) -> None:
+        with hold(locations) as lock:
             state.status = SyncStatus.RUNNING
             start = time.time()
 
@@ -405,7 +394,7 @@ class SyncManager:
                     sync_tool=cfg.sync_tool,
                 )
 
-                result = await self._sync_single_target(state, target_cfg, start, target_idx, len(all_targets))
+                result = await self._sync_single_target(state, target_cfg, start, target_idx, len(all_targets), lock)
                 if result:
                     bytes_sent, files_xfr = result
                     total_bytes_sent += bytes_sent
@@ -442,7 +431,7 @@ class SyncManager:
             else:
                 state._next_run = time.time() + cfg.interval
 
-    async def _sync_single_target(self, state: SyncState, target_cfg: "SyncConfig", start: float, idx: int, total: int) -> tuple[int, int] | None:  # type: ignore[name-defined]
+    async def _sync_single_target(self, state: SyncState, target_cfg: "SyncConfig", start: float, idx: int, total: int, lock: int) -> tuple[int, int] | None:  # type: ignore[name-defined]
         """Sync to a single target. Returns (bytes_sent, files_transferred) or None on failure."""
         _tmp = None
 
@@ -454,7 +443,7 @@ class SyncManager:
             else:
                 cmd, _tmp = _build_rsync_cmd(target_cfg), None
 
-            async with _start(target_cfg, cmd) as proc:
+            async with child_process(*cmd, group=True, pass_fds=(lock,)) as proc:
                 if idx == 0:
                     state.started_at = start
                 state.last_progress = ""

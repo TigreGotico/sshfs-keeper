@@ -16,7 +16,7 @@ from sshfs_keeper.process import child_process
 log = logging.getLogger(__name__)
 
 PROBE_TIMEOUT = 10
-"""Seconds that a mounted path may take to answer."""
+"""Seconds that a mounted path may take to answer, after the program that asks it has started."""
 MOUNT_TIMEOUT = 120
 """Seconds that a mount command may take."""
 UNMOUNT_TIMEOUT = 15
@@ -99,6 +99,7 @@ def _parse_mounts_macos() -> set[str]:
 
 _PROBE = """
 import os, sys
+print('started', flush=True)
 try:
     s = os.statvfs(sys.argv[1])
     print(s.f_frsize, s.f_blocks, s.f_bavail)
@@ -118,17 +119,24 @@ async def _statvfs(path: str) -> Optional[tuple[int, int, int]]:
     process of that thread cannot exit. So a child process makes the call.
 
     Raises:
-        ProbeError: When the child process cannot run. That says nothing about the mount.
+        ProbeError: When the child process does not run, or does not start in time. That says nothing about the mount.
     """
     cmd = (sys.executable, "-I", "-S", "-c", _PROBE, path)
     try:
-        async with child_process(*cmd, group=False, end_timeout=0) as proc, asyncio.timeout(PROBE_TIMEOUT):
-            stdout, _ = await proc.communicate()
+        async with child_process(*cmd, group=False, end_timeout=0) as proc:
+            assert proc.stdout is not None
+            try:
+                async with asyncio.timeout(PROBE_TIMEOUT):
+                    started = await proc.stdout.readline()
+            except TimeoutError:
+                raise ProbeError(f"the probe of {path} did not start in {PROBE_TIMEOUT}s") from None
+            async with asyncio.timeout(PROBE_TIMEOUT):
+                stdout, _ = await proc.communicate()
     except TimeoutError:
         return None
     except OSError as exc:
         raise ProbeError(f"cannot start the probe of {path}: {exc}") from exc
-    if proc.returncode != 0:
+    if proc.returncode != 0 or not started:
         raise ProbeError(f"the probe of {path} ended with status {proc.returncode}")
     if not stdout.strip():
         return None

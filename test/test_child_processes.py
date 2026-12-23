@@ -161,7 +161,7 @@ async def test_stop_before_the_start_does_nothing(tmp_path: Path) -> None:
     await _monitor(tmp_path).stop()
 
 
-@pytest.mark.parametrize("program", [None, "#!/bin/sh\nexit 127\n"], ids=["missing", "broken"])
+@pytest.mark.parametrize("program", [None, "#!/bin/sh\nexit 127\n", "#!/bin/sh\n"], ids=["missing", "broken", "silent"])
 async def test_a_probe_that_cannot_run_does_not_unmount(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str | None,
 ) -> None:
@@ -177,11 +177,18 @@ async def test_a_probe_that_cannot_run_does_not_unmount(
     monkeypatch.setattr(mount_module, "_parse_proc_mounts", lambda: {state.config.local})
     unmounts: list[MountConfig] = []
     monkeypatch.setattr(mount_module, "unmount", unmounts.append)
-    with pytest.raises(mount_module.ProbeError):
-        await monitor._check_one(state)
+    await monitor._check_one(state)
     assert (unmounts, state.status) == ([], MountStatus.HEALTHY)
     [snapshot] = await monitor.get_snapshot()
     assert snapshot["usage"] is None
+    assert "probe" in snapshot["last_error"]
+
+    monkeypatch.undo()
+    monkeypatch.setattr(mount_module, "_parse_proc_mounts", lambda: {state.config.local})
+    Path(state.config.local).mkdir()
+    await monitor._check_one(state)
+    [snapshot] = await monitor.get_snapshot()
+    assert snapshot["last_error"] is None
 
 
 async def test_a_cancelled_mount_command_leaves_its_group_alone(install: Callable[[str], Path]) -> None:
@@ -227,7 +234,7 @@ async def _ends_after(
 async def test_a_sync_has_no_time_limit(install: Callable[[str], Path]) -> None:
     pids = install(UNTIL_DONE)
     manager = _sync_manager()
-    ended, task = await _ends_after(manager._run_job(manager.states["j"]), pids, 30 * 86400)
+    ended, task = await _ends_after(manager._run_job(manager.states["j"], manager.states["j"].config, []), pids, 30 * 86400)
     assert not ended
     Path(f"{pids}.done").touch()
     await task
@@ -253,7 +260,7 @@ async def test_a_mounted_path_has_ten_seconds_to_answer(
     install: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch, seconds: int, in_time: bool,
 ) -> None:
     """The probe is a process of its own: a frozen mount can keep the process that asks it from exiting."""
-    pids = install(UNTIL_DONE + "echo 4096 262144 131072\n")
+    pids = install("#!/bin/sh\necho started\n" + UNTIL_DONE + "echo 4096 262144 131072\n")
     monkeypatch.setattr(sys, "executable", str(pids.parent / "sshfs"))
     ended, task = await _ends_after(mount_module.get_usage("/mnt/m"), pids, seconds)
     assert ended is not in_time
@@ -261,6 +268,51 @@ async def test_a_mounted_path_has_ten_seconds_to_answer(
     usage = {"total_gb": 1.0, "used_gb": 0.5, "free_gb": 0.5, "percent_used": 50.0}
     assert await task == (usage if in_time else None)
     assert await _all_end(pids)
+
+
+async def test_a_slow_start_of_the_probe_does_not_unmount(
+    tmp_path: Path, install: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A machine that swaps can need more than ten seconds to start Python. The mount is alive."""
+    pids = install(UNTIL_DONE + "echo started\necho 4096 262144 131072\n")
+    monitor = _monitor(tmp_path)
+    state = monitor.states["m"]
+    state.status = MountStatus.HEALTHY
+    monkeypatch.setattr(sys, "executable", str(pids.parent / "sshfs"))
+    monkeypatch.setattr(mount_module, "_parse_proc_mounts", lambda: {state.config.local})
+    unmounts: list[MountConfig] = []
+
+    async def unmount(cfg: MountConfig) -> bool:
+        unmounts.append(cfg)
+        return True
+
+    monkeypatch.setattr(mount_module, "unmount", unmount)
+    ended, task = await _ends_after(monitor._check_one(state), pids, 11)
+    Path(f"{pids}.done").touch()
+    await task
+    assert (ended, unmounts, state.status) == (True, [], MountStatus.HEALTHY)
+    assert "did not start in 10s" in (state.last_error or "")
+    assert await _all_end(pids)
+
+
+async def test_the_start_of_the_probe_takes_no_time_from_the_answer(
+    install: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pids = install(UNTIL_DONE + """echo started
+echo $$ >> "{pids}"
+while [ ! -e "{pids}.answer" ]; do sleep 0.02; done
+echo 4096 262144 131072
+""")
+    monkeypatch.setattr(sys, "executable", str(pids.parent / "sshfs"))
+    ended, task = await _ends_after(mount_module.get_usage("/mnt/m"), pids, 8)
+    Path(f"{pids}.done").touch()
+    await _wait_for(lambda: len(pids.read_text().split()) == 2)
+    await asyncio.sleep(0.1)
+    _advance(8)
+    await asyncio.sleep(0.2)
+    Path(f"{pids}.answer").touch()
+    usage = await task
+    assert (ended, usage and usage["total_gb"]) == (False, 1.0)
 
 
 @pytest.mark.parametrize(("seconds", "in_time"), [(13, True), (16, False)])
@@ -295,7 +347,7 @@ async def test_ssh_add_has_ten_seconds(
 
 async def test_a_long_sync_does_not_delay_the_other_jobs(install: Callable[[str], Path]) -> None:
     pids = install('#!/bin/sh\nfor last; do :; done\n[ "$last" = /quick ] && exit\n' + RUNS_ON.partition("\n")[2])
-    jobs = [SyncConfig(name="long", source="/s", target="/long"), SyncConfig("quick", "/s", "/quick", interval=0)]
+    jobs = [SyncConfig(name="long", source="/s1", target="/long"), SyncConfig("quick", "/s2", "/quick", interval=0)]
     manager = SyncManager({job.name: SyncState(config=job) for job in jobs})
     await manager.start()
     manager.states["quick"]._next_run = 0
@@ -322,31 +374,6 @@ async def test_a_slow_host_does_not_delay_the_other_mounts(
         assert monitor.states["slow"].status == MountStatus.MOUNTING
     finally:
         await monitor.stop()
-
-
-async def test_a_sync_that_outlives_a_killed_daemon_gets_no_second_one(install: Callable[[str], Path]) -> None:
-    pids = install(UNTIL_DONE)
-    code = """
-import asyncio
-from sshfs_keeper.sync import SyncConfig, SyncManager, SyncState
-state = SyncState(config=SyncConfig(name="j", source="/s", target="/d"))
-asyncio.run(SyncManager({"j": state})._run_job(state))
-"""
-    daemon = subprocess.Popen([sys.executable, "-c", code])
-    await _wait_for(pids.read_text)
-    daemon.kill()
-    daemon.wait()
-
-    manager = _sync_manager()
-    state = manager.states["j"]
-    try:
-        await asyncio.wait_for(manager._run_job(state), 5)
-        assert (state.status.value, len(pids.read_text().split())) == ("failed", 1)
-    finally:
-        Path(f"{pids}.done").touch()
-    assert await _all_end(pids)
-    await manager._run_job(state)
-    assert (state.status.value, len(pids.read_text().split())) == ("ok", 2)
 
 
 def test_the_systemd_units_keep_the_mounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

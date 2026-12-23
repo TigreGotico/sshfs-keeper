@@ -930,7 +930,9 @@ async def api_update_sync(name: str, payload: SyncPayload) -> dict:  # type: ign
         if payload.name in sm.states:
             raise HTTPException(status_code=409, detail=f"Sync '{payload.name}' already exists")
         sc.name = payload.name
-        sm.states[payload.name] = sm.states.pop(name)
+        states = {payload.name if key == name else key: value for key, value in sm.states.items()}
+        sm.states.clear()  # the jobs run in this order, so the renamed one keeps its place
+        sm.states.update(states)
         for i, s in enumerate(cfg.syncs):
             if s.name == name:
                 cfg.syncs[i] = sc

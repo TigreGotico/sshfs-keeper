@@ -83,17 +83,20 @@ async def _end(proc: asyncio.subprocess.Process, group: bool, timeout: float) ->
 
 
 class Tasks:
-    """Background tasks, at most one for each key."""
+    """Background tasks, at most one for each state object."""
 
     def __init__(self) -> None:
         self._tasks: dict[int, asyncio.Task[Any]] = {}
 
-    def start(self, function: Callable[[Any], Coroutine[Any, Any, Any]], argument: Any) -> None:
-        """Run *function* with *argument*, unless a task for this same object still runs."""
-        key = id(argument)
+    def __contains__(self, state: Any) -> bool:
+        return id(state) in self._tasks
+
+    def start(self, function: Callable[..., Coroutine[Any, Any, Any]], state: Any, *arguments: Any) -> None:
+        """Run *function* with *state* and *arguments*, unless a task for this same state still runs."""
+        key = id(state)
         if key in self._tasks:
             return
-        task = asyncio.create_task(function(argument))
+        task = asyncio.create_task(function(state, *arguments))
         self._tasks[key] = task
         task.add_done_callback(lambda _: self._done(key))
 

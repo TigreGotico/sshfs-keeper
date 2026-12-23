@@ -219,7 +219,7 @@ async def test_sync_lsyncd_job_runs() -> None:
     mock_proc = _make_proc_mock(returncode=0, stdout=b"", stderr=b"")
 
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     assert state.status.value == "ok"
 

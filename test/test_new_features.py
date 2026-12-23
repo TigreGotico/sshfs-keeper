@@ -228,7 +228,7 @@ async def test_sync_captures_output() -> None:
     )
 
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     assert len(state.last_output) > 0
     assert any("files transferred" in line for line in state.last_output)
@@ -249,7 +249,7 @@ async def test_sync_fail_count_increments() -> None:
     mock_proc = _make_proc_mock(returncode=1, stdout=b"", stderr=b"some error")
 
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     assert state.fail_count == 1
 
@@ -270,7 +270,7 @@ async def test_sync_fail_count_resets_on_success() -> None:
     )
 
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     assert state.fail_count == 0
 
@@ -292,7 +292,7 @@ async def test_sync_backoff_applied_after_max_retries() -> None:
 
     before = _time.time()
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     # fail_count is now 3 >= max_retries=3, backoff = 60 * 2^0 = 60
     assert state._next_run < before + 3600  # less than full interval
@@ -315,7 +315,7 @@ async def test_sync_normal_interval_when_below_max_retries() -> None:
 
     before = _time.time()
     with patch("asyncio.create_subprocess_exec", new=AsyncMock(return_value=mock_proc)):
-        await sm._run_job(state)
+        await sm._run_job(state, sc, [])
 
     # fail_count=1 < max_retries=3: use interval
     assert state._next_run >= before + 3590
