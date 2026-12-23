@@ -1,14 +1,20 @@
 """Tests for sshfs_keeper/main.py CLI helpers."""
 
 import argparse
+import contextlib
+import json
 import logging
 import os
 import signal
+import socket
+import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 from sshfs_keeper.config import AppConfig, DaemonConfig, MountConfig
@@ -264,3 +270,54 @@ def test_cmd_unmount_posts_unmount(capsys: pytest.CaptureFixture) -> None:
 
     out = capsys.readouterr().out
     assert "True" in out or "success" in out
+
+
+# ------------------------------------------------------------------
+# Shutdown of the real daemon
+# ------------------------------------------------------------------
+
+@pytest.mark.parametrize("whole_group", [False, True], ids=["daemon-only", "daemon-and-rsync"])
+def test_shutdown_with_an_open_event_stream_interrupts_transfers(tmp_path: Path, whole_group: bool) -> None:
+    """An open dashboard holds /api/events. systemd signals the whole group and kills it after 15 seconds."""
+    rsync = tmp_path / "bin" / "rsync"
+    rsync.parent.mkdir()
+    rsync.write_text(f'#!/bin/sh\ntrap "exit 20" TERM\necho $$ > "{tmp_path}/pid"\nwhile :; do sleep 0.1; done\n')
+    rsync.chmod(0o755)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    config = tmp_path / "config.toml"
+    config.write_text(f'[api]\nhost = "127.0.0.1"\nport = {port}\n')
+    env = {**os.environ, "HOME": str(tmp_path), "PATH": f"{rsync.parent}:{os.environ['PATH']}"}
+    url = f"http://127.0.0.1:{port}"
+    daemon = subprocess.Popen(
+        [sys.executable, "-m", "sshfs_keeper.main", "-c", str(config), "start"],
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+    )
+    try:
+        with httpx.Client(timeout=30) as client:
+            for _ in range(300):
+                try:
+                    client.get(f"{url}/health")
+                    break
+                except httpx.ConnectError:
+                    time.sleep(0.1)
+            with client.stream("GET", f"{url}/api/events") as events:
+                assert events.status_code == 200
+                transfer = {"protocol": "local", "source": "/s", "dest": "/d"}
+                assert client.post(f"{url}/api/transfers", json=transfer).status_code == 200
+                while not (tmp_path / "pid").exists() or not (tmp_path / "pid").read_text():
+                    time.sleep(0.05)
+                if whole_group:
+                    os.killpg(daemon.pid, signal.SIGTERM)
+                else:
+                    daemon.terminate()
+                assert daemon.wait(timeout=15) == 0
+        records = json.loads((tmp_path / ".config" / "sshfs-keeper" / "transfers.json").read_text())
+        assert [r["status"] for r in records] == ["interrupted"]
+        with pytest.raises(ProcessLookupError):
+            os.kill(int((tmp_path / "pid").read_text()), 0)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(daemon.pid, signal.SIGKILL)
+        daemon.wait()

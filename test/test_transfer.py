@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import time
 from pathlib import Path
 from typing import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -289,3 +290,97 @@ async def test_cancel_works_before_the_process_runs(
     await asyncio.wait_for(asyncio.gather(*manager._tasks), timeout=20)
     assert _alive(rsync_pids) == []
     assert manager._transfers[tid].status == TransferStatus.CANCELLED
+
+
+# The first run writes a line and stays until SIGTERM. A later run
+# outlasts the slow exit of the first one and then writes more than a pipe holds.
+TWO_RUNS = """#!/bin/sh
+echo $$ >> "{dir}/pids"
+if [ "$(wc -l < "{dir}/pids")" -eq 1 ]; then
+  trap '{on_term}' TERM
+  echo first
+  touch "{dir}/ready"
+  while :; do sleep 0.1; done
+fi
+sleep 1
+i=0
+while [ $i -lt 6000 ]; do i=$((i+1)); echo "file number $i of the second run 100%"; done
+"""
+SLOW_EXIT = "sleep 0.5; exit 20"
+
+
+async def _start_first_run(manager: TransferManager, directory: Path, on_term: str) -> str:
+    tool = directory / "rsync"
+    tool.write_text(TWO_RUNS.format(dir=directory, on_term=on_term))
+    tid = await manager.start(TransferRequest(protocol="local", source="/s", dest="/d"))
+    while not (directory / "ready").exists():
+        await asyncio.sleep(0.01)
+    return tid
+
+
+async def _all_runs_end(manager: TransferManager) -> None:
+    while manager._tasks:
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("on_term", [SLOW_EXIT, ""], ids=["slow-exit", "ignores-sigterm"])
+@pytest.mark.parametrize("delay", [0, 0.2])
+async def test_resume_while_the_old_process_still_exits(
+    manager: TransferManager, tmp_path: Path, rsync_pids: Path, monkeypatch: pytest.MonkeyPatch,
+    on_term: str, delay: float,
+) -> None:
+    monkeypatch.setattr("sshfs_keeper.transfer._STOP_TIMEOUT", 2)
+    tid = await _start_first_run(manager, tmp_path, on_term)
+    assert await manager.cancel(tid) is True
+    await asyncio.sleep(delay)
+    before = time.monotonic()
+    assert await manager.resume(tid) is True
+    assert time.monotonic() - before < 0.4  # the web request does not wait for the old process
+    assert manager._transfers[tid].status == TransferStatus.PENDING
+
+    await asyncio.wait_for(_all_runs_end(manager), timeout=20)
+    state = manager._transfers[tid]
+    assert state.status == TransferStatus.DONE
+    assert state.error is None
+    assert state.output[-1] == "file number 6000 of the second run 100%"
+    assert "first" not in state.output
+    assert len(rsync_pids.read_text().split()) == 2
+    assert _alive(rsync_pids) == []
+
+
+async def test_only_the_last_of_several_resumes_runs(
+    manager: TransferManager, tmp_path: Path, rsync_pids: Path,
+) -> None:
+    tid = await _start_first_run(manager, tmp_path, SLOW_EXIT)
+    for _ in range(3):
+        assert await manager.cancel(tid) is True
+        assert await manager.resume(tid) is True
+        await asyncio.sleep(0)
+    await asyncio.wait_for(_all_runs_end(manager), timeout=20)
+    assert manager._transfers[tid].status == TransferStatus.DONE
+    assert len(rsync_pids.read_text().split()) == 2
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_stop_ends_a_process_that_ignores_sigterm(
+    manager: TransferManager, tmp_path: Path, rsync_pids: Path, monkeypatch: pytest.MonkeyPatch, resume: bool,
+) -> None:
+    monkeypatch.setattr("sshfs_keeper.transfer._STOP_TIMEOUT", 0.5)
+    tid = await _start_first_run(manager, tmp_path, "")
+    await manager.cancel(tid)
+    if resume:
+        await manager.resume(tid)
+    await asyncio.wait_for(manager.stop(), timeout=20)
+    assert _alive(rsync_pids) == []
+    assert len(rsync_pids.read_text().split()) == 1
+    expected = TransferStatus.INTERRUPTED if resume else TransferStatus.CANCELLED
+    assert manager._transfers[tid].status == expected
+
+
+@pytest.mark.parametrize(("code", "status"), [(20, "interrupted"), (-15, "interrupted"), (23, "failed")])
+async def test_a_signal_interrupts_a_transfer(manager: TransferManager, code: int, status: str) -> None:
+    """systemd sends SIGTERM to the daemon and to its rsync at the same time."""
+    with patch("asyncio.create_subprocess_exec", return_value=_make_proc(code, b"text\n")):
+        tid = await manager.start(TransferRequest(protocol="local", source="/s", dest="/d"))
+        await asyncio.gather(*manager._tasks)
+    assert manager._transfers[tid].status.value == status

@@ -160,6 +160,7 @@ async def _run(config: AppConfig) -> None:
         access_log=True,
         ssl_certfile=config.api.ssl_certfile or None,
         ssl_keyfile=config.api.ssl_keyfile or None,
+        timeout_graceful_shutdown=3,  # an open dashboard holds an event stream that never ends
     )
     server = uvicorn.Server(server_config)
     server_task = asyncio.create_task(server.serve(), name="uvicorn")
@@ -180,10 +181,10 @@ async def _run(config: AppConfig) -> None:
 
     reload_task.cancel()
     server.should_exit = True
+    await transfer_manager.stop()
     await server_task
     await monitor.stop()
     await sync_manager.stop()
-    await transfer_manager.stop()
 
 
 def _do_reload(config: AppConfig, monitor: Monitor) -> None:
