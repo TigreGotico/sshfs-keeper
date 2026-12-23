@@ -1,5 +1,6 @@
 """Configuration loading and models."""
 
+import ipaddress
 import sys
 import logging
 from dataclasses import dataclass, field
@@ -58,11 +59,21 @@ class DaemonConfig:
     json_logs: bool = False
 
 
+def is_loopback(host: str) -> bool:
+    """Return True if *host* is ``localhost`` or a loopback address."""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
+
+
 @dataclass
 class ApiConfig:
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 8765
     api_key: Optional[str] = None
+    allowed_hosts: list[str] = field(default_factory=list)
+    """Extra DNS names under which browsers and clients reach the daemon."""
     ssl_certfile: Optional[str] = None
     ssl_keyfile: Optional[str] = None
 
@@ -164,6 +175,9 @@ class AppConfig:
         lines.append(f"port = {self.api.port}")
         if self.api.api_key:
             lines.append(f'api_key = "{self.api.api_key}"')
+        if self.api.allowed_hosts:
+            hosts_str = ", ".join(f'"{h}"' for h in self.api.allowed_hosts)
+            lines.append(f"allowed_hosts = [{hosts_str}]")
         if self.api.ssl_certfile:
             lines.append(f'ssl_certfile = "{self.api.ssl_certfile}"')
         if self.api.ssl_keyfile:
@@ -240,8 +254,11 @@ class AppConfig:
             _os.close(fd)
             # Keep one backup of the previous config before replacing
             if path.exists():
-                import shutil as _shutil
-                _shutil.copy2(path, path.with_suffix(".bak"))
+                # mkstemp creates the file with mode 0600: the backup holds the same secrets
+                bak_fd, bak_tmp = _tempfile.mkstemp(dir=path.parent, prefix=".config-", suffix=".tmp")
+                with _os.fdopen(bak_fd, "wb") as bak_fh:
+                    bak_fh.write(path.read_bytes())
+                _os.replace(bak_tmp, path.with_suffix(".bak"))
             _os.replace(tmp, path)
         except Exception:
             try:
@@ -340,7 +357,8 @@ class AppConfig:
                             path, len(bak_mounts),
                         )
                         import shutil as _shutil
-                        _shutil.copy2(bak_path, path)
+                        _shutil.copyfile(bak_path, path)
+                        path.chmod(0o600)
                         mounts = bak_mounts
                         hosts = [HostConfig(**h) for h in bak_raw.get("host", [])]
                         hosts, mounts, syncs = cls._migrate_to_hosts(hosts, mounts, syncs)

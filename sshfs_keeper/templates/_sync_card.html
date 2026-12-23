@@ -1,4 +1,4 @@
-<div class="card" id="sync-card-{{ s.name }}">
+<div class="card" id="sync-card-{{ s.name | urlencode }}">
   <div class="card-header">
     <span class="card-name" title="{{ s.name }}">{{ s.name }}</span>
     <span class="badge badge-{{ s.status }}">{{ s.status }}</span>
@@ -37,9 +37,9 @@
       hx-get="/api/syncs/{{ s.name | urlencode }}/log"
       hx-target="#log-content"
       hx-swap="innerHTML"
-      hx-on::after-request="document.getElementById('log-overlay').classList.add('open');document.getElementById('log-modal-title').textContent='Sync log — {{ s.name }}'">📋 Log</button>
+      hx-on::after-request="document.getElementById('log-overlay').classList.add('open');document.getElementById('log-modal-title').textContent='Sync log — ' + {{ s.name | tojson | forceescape }}">📋 Log</button>
     <button class="btn btn-edit"
-      onclick="openSyncModal('{{ s.name }}','{{ s.source }}','{{ s.target }}',{{ s.interval }},'{{ s.options }}','{{ s.sync_tool }}','{{ s.source_host }}','{{ s.source_path }}','{{ s.target_host }}','{{ s.target_path }}','{{ s.identity or '' }}')">✎ Edit</button>
+      onclick="openSyncModal({{ s.name | tojson | forceescape }},{{ s.source | tojson | forceescape }},{{ s.target | tojson | forceescape }},{{ s.interval | tojson | forceescape }},{{ s.options | tojson | forceescape }},{{ s.sync_tool | tojson | forceescape }},{{ s.source_host | tojson | forceescape }},{{ s.source_path | tojson | forceescape }},{{ s.target_host | tojson | forceescape }},{{ s.target_path | tojson | forceescape }},{{ (s.identity or '') | tojson | forceescape }})">✎ Edit</button>
     {% if s.enabled %}
     <button class="btn btn-disable"
       hx-post="/api/syncs/{{ s.name | urlencode }}/disable"

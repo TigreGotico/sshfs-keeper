@@ -40,7 +40,7 @@
   <td>
     <div style="display:flex;gap:0.3rem">
       <button class="btn" style="font-size:0.75rem;padding:0.25rem 0.6rem"
-              onclick="openTransferLog('{{ t.id }}')">log</button>
+              onclick="openTransferLog({{ t.id | tojson | forceescape }})">log</button>
       {% if t.status in ('running', 'pending') %}
       <button class="btn btn-danger" style="font-size:0.75rem;padding:0.25rem 0.5rem"
               hx-delete="/api/transfers/{{ t.id }}"

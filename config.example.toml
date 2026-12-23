@@ -9,9 +9,10 @@ backoff_base = 60            # seconds; doubles each retry cycle (60, 120, 240..
 log_level = "INFO"           # DEBUG | INFO | WARNING | ERROR
 
 [api]
-host = "0.0.0.0"
+host = "127.0.0.1"           # this machine only; set "0.0.0.0" and an api_key to open it to the network
 port = 8765
-# api_key = "changeme"       # optional: require X-API-Key header on write endpoints
+# api_key = "a-long-random-string"    # require the X-API-Key header on every /api route
+# allowed_hosts = ["nas.example.com"]  # DNS names of a reverse proxy in front of the daemon
 
 [[mount]]
 name = "nas-media"

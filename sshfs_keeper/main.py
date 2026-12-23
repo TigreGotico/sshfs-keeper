@@ -12,6 +12,7 @@ from typing import Optional
 
 import uvicorn
 
+from sshfs_keeper.access import warn_if_exposed
 from sshfs_keeper.config import AppConfig, CONFIG_DIR
 from sshfs_keeper.monitor import Monitor
 from sshfs_keeper.sync import SyncManager, SyncState
@@ -260,6 +261,7 @@ def _cmd_start(args: argparse.Namespace) -> None:
         config.api.host,
         config.api.port,
     )
+    warn_if_exposed(config.api)
 
     _write_pid()
     try:
@@ -281,8 +283,9 @@ def _cmd_status(args: argparse.Namespace) -> None:
 
     port = args.port or 8765
     url = f"http://127.0.0.1:{port}/api/status"
+    headers = {"X-API-Key": args.api_key} if args.api_key else {}
     try:
-        resp = httpx.get(url, timeout=5)
+        resp = httpx.get(url, headers=headers, timeout=5)
         resp.raise_for_status()
         data = resp.json()
     except Exception as exc:
@@ -510,7 +513,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="sshfs-keeper daemon and control CLI")
     parser.add_argument("-c", "--config", type=Path, default=None, help="Path to config.toml")
     parser.add_argument("--port", type=int, default=None, help="API port (default: 8765)")
-    parser.add_argument("--api-key", default=None, help="X-API-Key header value for write commands")
+    parser.add_argument("--api-key", default=None, help="The api_key of the daemon, when its config sets one")
 
     sub = parser.add_subparsers(dest="command")
 

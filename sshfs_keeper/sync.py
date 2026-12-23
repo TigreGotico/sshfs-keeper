@@ -10,6 +10,8 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
+from sshfs_keeper.args import check_operand, quote_lua, quote_rsh
+
 if TYPE_CHECKING:
     from sshfs_keeper.config import DaemonConfig
 
@@ -99,9 +101,9 @@ def _build_rsync_cmd(cfg: "SyncConfig") -> list[str]:  # type: ignore[name-defin
     if _is_remote(cfg.source) or _is_remote(cfg.target):
         ssh = "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
         if cfg.identity:
-            ssh += f" -i {cfg.identity}"
+            ssh += f" -i {quote_rsh(cfg.identity)}"
         cmd += ["-e", ssh]
-    cmd += [cfg.source, cfg.target]
+    cmd += [check_operand(cfg.source), check_operand(cfg.target)]
     return cmd
 
 
@@ -120,10 +122,13 @@ def _build_lsyncd_cmd(cfg: "SyncConfig") -> tuple[list[str], str]:  # type: igno
     Returns:
         Tuple of (command list, tmp file path).
     """
+    check_operand(cfg.source)
+    check_operand(cfg.target)
+
     # Build ssh options string for lsyncd
     ssh_opts = "-o BatchMode=yes -o StrictHostKeyChecking=accept-new"
     if cfg.identity:
-        ssh_opts += f" -i {cfg.identity}"
+        ssh_opts += f" -i {quote_rsh(cfg.identity)}"
 
     # Determine whether target is remote (user@host:/path) or local
     import re as _re
@@ -134,11 +139,11 @@ def _build_lsyncd_cmd(cfg: "SyncConfig") -> tuple[list[str], str]:  # type: igno
         sync_block = (
             "sync{\n"
             "  default.rsyncssh,\n"
-            f'  source = "{cfg.source}",\n'
-            f'  host = "{user_host}",\n'
-            f'  targetdir = "{remote_path}",\n'
+            f"  source = {quote_lua(cfg.source)},\n"
+            f"  host = {quote_lua(user_host)},\n"
+            f"  targetdir = {quote_lua(remote_path)},\n"
             f'  rsync = {{archive=true, compress=true}},\n'
-            f'  ssh = {{options = "{ssh_opts}"}},\n'
+            f"  ssh = {{options = {quote_lua(ssh_opts)}}},\n"
             "}"
         )
     else:
@@ -146,8 +151,8 @@ def _build_lsyncd_cmd(cfg: "SyncConfig") -> tuple[list[str], str]:  # type: igno
         sync_block = (
             "sync{\n"
             "  default.rsync,\n"
-            f'  source = "{cfg.source}",\n'
-            f'  target = "{cfg.target}",\n'
+            f"  source = {quote_lua(cfg.source)},\n"
+            f"  target = {quote_lua(cfg.target)},\n"
             f'  rsync = {{archive=true, compress=true}},\n'
             "}"
         )
@@ -178,6 +183,8 @@ def _build_rclone_sync_cmd(cfg: "SyncConfig") -> list[str]:  # type: ignore[name
     """
     from sshfs_keeper.mount import _ssh_remote_to_rclone
 
+    check_operand(cfg.source)
+    check_operand(cfg.target)
     source = _ssh_remote_to_rclone(cfg.source) if ":" in cfg.source else cfg.source
     target = _ssh_remote_to_rclone(cfg.target) if ":" in cfg.target else cfg.target
 
