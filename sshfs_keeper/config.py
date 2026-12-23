@@ -353,7 +353,7 @@ class AppConfig:
                 return restored
             if not path.exists():
                 log.warning("No config file found; using defaults with no mounts.")
-                return cls()
+                return cls(_path=path)
 
         log.info("Loading config from %s", path)
         if raw and not raw.get("mount"):
