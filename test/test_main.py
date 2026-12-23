@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+from sshfs_keeper import api as api_module
 from sshfs_keeper.config import AppConfig, DaemonConfig, MountConfig
 from sshfs_keeper.main import (
     _do_reload,
@@ -32,6 +34,7 @@ from sshfs_keeper.main import (
     _cmd_unmount,
 )
 from sshfs_keeper.monitor import Monitor, MountState
+from sshfs_keeper.sync import SyncManager, SyncState
 
 
 # ------------------------------------------------------------------
@@ -113,7 +116,7 @@ def test_do_reload_adds_new_mount(tmp_path: Path) -> None:
     )
     m = _make_monitor_for_reload()
     m._cfg._path = toml
-    _do_reload(m._cfg, m)
+    _do_reload(m._cfg, m, SyncManager({}))
     assert "b" in m.states
 
 
@@ -122,7 +125,7 @@ def test_do_reload_removes_deleted_mount(tmp_path: Path) -> None:
     toml.write_text("[daemon]\n")  # no mounts
     m = _make_monitor_for_reload()
     m._cfg._path = toml
-    _do_reload(m._cfg, m)
+    _do_reload(m._cfg, m, SyncManager({}))
     assert "a" not in m.states
 
 
@@ -134,7 +137,7 @@ def test_do_reload_preserves_existing_state(tmp_path: Path) -> None:
     m = _make_monitor_for_reload()
     m.states["a"].mount_count = 42  # runtime state
     m._cfg._path = toml
-    _do_reload(m._cfg, m)
+    _do_reload(m._cfg, m, SyncManager({}))
     assert m.states["a"].mount_count == 42
 
 
@@ -144,8 +147,135 @@ def test_do_reload_handles_bad_toml(tmp_path: Path, caplog: pytest.LogCaptureFix
     m = _make_monitor_for_reload()
     m._cfg._path = toml
     with caplog.at_level(logging.WARNING):
-        _do_reload(m._cfg, m)  # must not raise
+        _do_reload(m._cfg, m, SyncManager({}))  # must not raise
     assert "a" in m.states  # unchanged
+
+
+RELOAD_FILE = """
+[[host]]
+name = "{host}"
+hostname = "{host}"
+user = "u"
+
+[[mount]]
+name = "m"
+remote = "u@{host}:/p"
+local = "/mnt/m"
+host_name = "{host}"
+path = "/p"
+
+[[sync]]
+name = "s"
+source = "/a"
+target = "/{host}"
+"""
+
+
+@pytest.fixture
+def reloaded(tmp_path: Path) -> tuple[AppConfig, Monitor, SyncManager]:
+    """A daemon that started with the host "old" in the file, and reloaded it with the host "new"."""
+    path = tmp_path / "config.toml"
+    path.write_text(RELOAD_FILE.format(host="old"))
+    config = AppConfig.load(path)
+    monitor = Monitor(config)
+    syncs = SyncManager({s.name: SyncState(config=s) for s in config.syncs})
+    monitor.states["m"].mount_count = syncs.states["s"].run_count = 42
+    api_module.setup(monitor, config, syncs)
+    path.write_text(RELOAD_FILE.format(host="new") + '\n[[sync]]\nname = "added"\nsource = "/a"\ntarget = "/b"\n')
+    _do_reload(config, monitor, syncs)
+    return config, monitor, syncs
+
+
+def _facts(path: Path) -> dict[str, object]:
+    """Read the file itself: load() adds a host table for each remote."""
+    raw = tomllib.loads(path.read_text())
+    return {
+        "hosts": [h["name"] for h in raw["host"]],
+        "mounts": [(m["name"], m["remote"], m["enabled"], m.get("mount_tool", "sshfs")) for m in raw.get("mount", [])],
+        "syncs": [(s["name"], s["target"], s["enabled"]) for s in raw["sync"]],
+    }
+
+
+UNCHANGED = {
+    "hosts": ["new"],
+    "mounts": [("m", "u@new:/p", True, "sshfs")],
+    "syncs": [("s", "/new", True), ("added", "/b", True)],
+}
+EDITED_MOUNT = {"name": "m", "remote": "u@api:/p", "local": "/mnt/m"}
+EDITED_SYNC = {"name": "s", "source": "/a", "target": "/api"}
+
+
+@pytest.mark.parametrize(
+    ("method", "url", "body", "change"),
+    [
+        ("PUT", "/api/settings", {"check_interval": 5}, {}),
+        ("PUT", "/api/mounts/m", EDITED_MOUNT, {"mounts": [("m", "u@api:/p", True, "sshfs")]}),
+        ("PUT", "/api/mounts/m", {**EDITED_MOUNT, "name": "r"}, {"mounts": [("r", "u@api:/p", True, "sshfs")]}),
+        ("POST", "/api/mounts/m/disable", None, {"mounts": [("m", "u@new:/p", False, "sshfs")]}),
+        ("PATCH", "/api/mounts/m/backend", None, {"mounts": [("m", "u@new:/p", True, "rclone")]}),
+        ("DELETE", "/api/mounts/m", None, {"mounts": []}),
+        ("PUT", "/api/syncs/s", EDITED_SYNC, {"syncs": [("s", "/api", True), ("added", "/b", True)]}),
+        ("POST", "/api/syncs/s/disable", None, {"syncs": [("s", "/new", False), ("added", "/b", True)]}),
+        ("POST", "/api/syncs/added/disable", None, {"syncs": [("s", "/new", True), ("added", "/b", False)]}),
+        ("DELETE", "/api/syncs/s", None, {"syncs": [("added", "/b", True)]}),
+    ],
+)
+async def test_an_api_change_after_a_reload_is_saved_and_brings_back_no_old_value(
+    reloaded: tuple[AppConfig, Monitor, SyncManager], method: str, url: str, body: object, change: dict[str, object],
+) -> None:
+    config, _, _ = reloaded
+    transport = httpx.ASGITransport(app=api_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        assert (await client.request(method, url, json=body)).status_code == 200
+    assert _facts(config._path) == {**UNCHANGED, **change}
+
+
+async def test_enable_after_a_reload_is_saved(reloaded: tuple[AppConfig, Monitor, SyncManager]) -> None:
+    config, _, _ = reloaded
+    transport = httpx.ASGITransport(app=api_module.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+        for action in ("disable", "enable"):
+            for url in ("/api/mounts/m/", "/api/syncs/s/"):
+                assert (await client.post(url + action)).status_code == 200
+    assert _facts(config._path) == UNCHANGED
+
+
+def test_a_reload_applies_the_file_and_keeps_the_runtime_state(
+    reloaded: tuple[AppConfig, Monitor, SyncManager],
+) -> None:
+    config, monitor, syncs = reloaded
+    assert monitor.states["m"].config.remote == "u@new:/p"
+    assert syncs.states["s"].config.target == "/new"
+    assert (monitor.states["m"].mount_count, syncs.states["s"].run_count) == (42, 42)
+    assert config._path is not None
+    config._path.write_text(RELOAD_FILE.format(host="new"))
+    _do_reload(config, monitor, syncs)
+    assert list(syncs.states) == ["s"]
+
+
+@pytest.mark.parametrize("content", [None, RELOAD_FILE.format(host="x") * 2], ids=["missing", "duplicate-names"])
+def test_a_reload_without_a_valid_file_changes_nothing(
+    reloaded: tuple[AppConfig, Monitor, SyncManager], content: str | None,
+) -> None:
+    config, monitor, syncs = reloaded
+    assert config._path is not None
+    config._path.unlink()
+    if content:
+        config._path.write_text(content)
+    _do_reload(config, monitor, syncs)
+    config.save()
+    assert _facts(config._path) == UNCHANGED
+    assert (list(monitor.states), list(syncs.states)) == (["m"], ["s", "added"])
+
+
+def test_a_reload_does_not_restore_a_removed_last_mount(tmp_path: Path) -> None:
+    m = _make_monitor_for_reload()
+    m._cfg._path = tmp_path / "config.toml"
+    m._cfg.save()
+    m._cfg.save()  # writes config.bak
+    m._cfg._path.write_text("[daemon]\n")
+    _do_reload(m._cfg, m, SyncManager({}))
+    assert m.states == {}
 
 
 # ------------------------------------------------------------------

@@ -7,14 +7,15 @@ import logging.handlers
 import os
 import signal
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import uvicorn
 
 from sshfs_keeper.access import warn_if_exposed
 from sshfs_keeper.config import AppConfig, CONFIG_DIR
-from sshfs_keeper.monitor import Monitor
+from sshfs_keeper.monitor import Monitor, MountState
 from sshfs_keeper.sync import SyncManager, SyncState
 from sshfs_keeper.transfer import TransferManager
 from sshfs_keeper import api as api_module
@@ -173,7 +174,7 @@ async def _run(config: AppConfig) -> None:
             await asyncio.sleep(0.5)
             if reload_event.is_set():
                 reload_event.clear()
-                _do_reload(config, monitor)
+                _do_reload(config, monitor, sync_manager)
 
     reload_task = asyncio.create_task(_reload_watcher(), name="reload-watcher")
 
@@ -187,46 +188,59 @@ async def _run(config: AppConfig) -> None:
     await transfer_manager.stop()  # a request can start a transfer until the server ends
 
 
-def _do_reload(config: AppConfig, monitor: Monitor) -> None:
-    """Re-read config from disk and update the monitor's mount states in-place.
+def _do_reload(config: AppConfig, monitor: Monitor, sync_manager: SyncManager) -> None:
+    """Re-read config from disk and update the running mounts and sync jobs in-place.
 
-    New mounts are added; removed mounts are deleted; existing mounts retain
-    their runtime state so retry counts and backoff are preserved.
+    The file wins over the running config. A mount or job that exists on both sides
+    keeps its runtime state, so retry counts and backoff are preserved. Nothing
+    changes when the file is missing or not valid.
 
     Args:
         config: Currently running :class:`~sshfs_keeper.config.AppConfig` (mutated in-place).
         monitor: Running :class:`~sshfs_keeper.monitor.Monitor` (states dict mutated in-place).
+        sync_manager: Running :class:`~sshfs_keeper.sync.SyncManager` (states dict mutated in-place).
     """
     log = logging.getLogger(__name__)
+    if config._path and not config._path.exists():
+        log.warning("Config reload failed: %s does not exist", config._path)
+        return
     try:
-        fresh = AppConfig.load(config._path)
+        # no restore: the user may have just removed the last mount from the file
+        fresh = AppConfig.load(config._path, restore=False)
     except Exception as exc:
         log.warning("Config reload failed: %s", exc)
         return
+    errors = fresh.validate()
+    if errors:
+        log.warning("Config reload failed: %s", "; ".join(errors))
+        return
 
-    # Update daemon settings
     config.daemon = fresh.daemon
     config.api = fresh.api
     config.notifications = fresh.notifications
-
-    # Add new mounts
-    fresh_names = {m.name for m in fresh.mounts}
-    existing_names = set(monitor.states.keys())
-    for mc in fresh.mounts:
-        if mc.name not in existing_names:
-            from sshfs_keeper.monitor import MountState
-            monitor.states[mc.name] = MountState(config=mc)
-            log.info("[reload] added mount '%s'", mc.name)
-
-    # Remove deleted mounts
-    for name in list(existing_names):
-        if name not in fresh_names:
-            del monitor.states[name]
-            log.info("[reload] removed mount '%s'", name)
-
+    config.hosts = fresh.hosts
     config.mounts = fresh.mounts
     config.syncs = fresh.syncs
+    _update_states("mount", monitor.states, config.mounts, MountState)
+    _update_states("sync", sync_manager.states, config.syncs, SyncState)
     log.info("Config reloaded from disk")
+
+
+def _update_states(kind: str, states: dict[str, Any], configs: list[Any], new_state: Callable[..., Any]) -> None:
+    """Make *states* hold one state for each of *configs*, with that same config object.
+
+    The API edits the config of a state and then saves the AppConfig, so both must share the object.
+    """
+    log = logging.getLogger(__name__)
+    for cfg in configs:
+        if cfg.name in states:
+            states[cfg.name].config = cfg
+        else:
+            states[cfg.name] = new_state(config=cfg)
+            log.info("[reload] added %s '%s'", kind, cfg.name)
+    for name in states.keys() - {cfg.name for cfg in configs}:
+        del states[name]
+        log.info("[reload] removed %s '%s'", kind, name)
 
 
 def _cmd_start(args: argparse.Namespace) -> None:
