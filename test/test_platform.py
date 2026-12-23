@@ -186,8 +186,7 @@ def test_build_lsyncd_cmd_local_to_local(tmp_path: Path) -> None:
     sc = SyncConfig(name="j", source="/src", target="/dst", sync_tool="lsyncd")
     cmd, tmp_file = _build_lsyncd_cmd(sc)
     try:
-        assert cmd[0] == "lsyncd"
-        assert "--oneshot" in cmd
+        assert cmd == ["lsyncd", "-nodaemon", "-onepass", tmp_file]
         assert Path(tmp_file).exists()
         content = Path(tmp_file).read_text()
         assert "default.rsync" in content

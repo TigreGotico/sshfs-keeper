@@ -113,8 +113,9 @@ def _build_lsyncd_cmd(cfg: "SyncConfig") -> tuple[list[str], str]:  # type: igno
     Writes a minimal lsyncd Lua config to a temp file and returns the command
     list together with the temp file path (caller is responsible for deletion).
 
-    lsyncd is invoked with ``--oneshot`` so it performs a one-time sync and
-    exits — matching the interval-based scheduler used for rsync jobs.
+    With ``-onepass`` (lsyncd 2.3.0 and later) it syncs once and exits, as the
+    interval-based scheduler needs. Without ``-nodaemon`` it would detach and
+    report success before the sync.
 
     Args:
         cfg: Sync job configuration.
@@ -125,10 +126,10 @@ def _build_lsyncd_cmd(cfg: "SyncConfig") -> tuple[list[str], str]:  # type: igno
     check_operand(cfg.source)
     check_operand(cfg.target)
 
-    # Build ssh options string for lsyncd
-    ssh_opts = "-o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+    # lsyncd adds the options and the key to the rsync --rsh string as they are
+    ssh = 'options = {BatchMode = "yes", StrictHostKeyChecking = "accept-new"}'
     if cfg.identity:
-        ssh_opts += f" -i {quote_rsh(cfg.identity)}"
+        ssh += f", identityFile = {quote_lua(quote_rsh(cfg.identity))}"
 
     # Determine whether target is remote (user@host:/path) or local
     import re as _re
@@ -143,7 +144,7 @@ def _build_lsyncd_cmd(cfg: "SyncConfig") -> tuple[list[str], str]:  # type: igno
             f"  host = {quote_lua(user_host)},\n"
             f"  targetdir = {quote_lua(remote_path)},\n"
             f'  rsync = {{archive=true, compress=true}},\n'
-            f"  ssh = {{options = {quote_lua(ssh_opts)}}},\n"
+            f"  ssh = {{{ssh}}},\n"
             "}"
         )
     else:
@@ -166,7 +167,7 @@ def _build_lsyncd_cmd(cfg: "SyncConfig") -> tuple[list[str], str]:  # type: igno
         import os as _os
         _os.close(tmp_fd)
 
-    return ["lsyncd", "--oneshot", tmp_path], tmp_path
+    return ["lsyncd", "-nodaemon", "-onepass", tmp_path], tmp_path
 
 
 def _build_rclone_sync_cmd(cfg: "SyncConfig") -> list[str]:  # type: ignore[name-defined]
