@@ -5,7 +5,7 @@ import logging
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 log = logging.getLogger(__name__)
 
@@ -115,12 +115,15 @@ class AppConfig:
     syncs: list[SyncConfig] = field(default_factory=list)
     _path: Optional[Path] = field(default=None, repr=False, compare=False)
 
-    def save(self) -> None:
-        """Write the current config back to disk as TOML."""
+    def save(self, *, last_mount_deleted: bool = False) -> None:
+        """Write the current config back to disk as TOML.
+
+        A config without mounts replaces a file that has mounts only when *last_mount_deleted* is set.
+        """
         import traceback as _tb
 
         # Guard against wiping mounts: refuse to save 0 mounts if disk has mounts
-        if not self.mounts:
+        if not self.mounts and not last_mount_deleted:
             path = self._path
             if path is None:
                 for candidate in CONFIG_SEARCH_PATHS:
@@ -155,6 +158,9 @@ class AppConfig:
         path.parent.mkdir(parents=True, exist_ok=True)
 
         lines: list[str] = []
+        if not self.mounts:
+            lines.append("no_mounts = true  # load() restores mounts from the backup without this")
+            lines.append("")
         lines.append("[daemon]")
         lines.append(f"check_interval = {self.daemon.check_interval}")
         lines.append(f"remount_delay = {self.daemon.remount_delay}")
@@ -312,8 +318,11 @@ class AppConfig:
         return errors
 
     @classmethod
-    def load(cls, path: Optional[Path] = None) -> "AppConfig":
-        """Load config from *path* or the first existing search path."""
+    def load(cls, path: Optional[Path] = None, *, restore: bool = True) -> "AppConfig":
+        """Load config from *path* or the first existing search path.
+
+        With *restore*, a file without mounts gets the mounts and the missing tables of its backup.
+        """
         if path is None:
             for candidate in CONFIG_SEARCH_PATHS:
                 if candidate.exists():
@@ -328,41 +337,60 @@ class AppConfig:
         with open(path, "rb") as fh:
             raw = tomllib.load(fh)
 
-        daemon = DaemonConfig(**raw.get("daemon", {}))
-        api = ApiConfig(**raw.get("api", {}))
-        notifications = NotificationsConfig(**raw.get("notifications", {}))
-        hosts = [HostConfig(**h) for h in raw.get("host", [])]
-        mounts = [MountConfig(**m) for m in raw.get("mount", [])]
-        syncs = [SyncConfig(**s) for s in raw.get("sync", [])]
+        config = None
+        if restore and not raw.get("mount") and not raw.get("no_mounts"):
+            config = cls._restore(path, raw)
+        config = config or cls._from_tables(raw)
+        config._path = path
+        return config
 
+    @classmethod
+    def _from_tables(cls, raw: dict[str, Any]) -> "AppConfig":
+        """Build the config from the tables of a file. Raises TypeError for an unknown field."""
         # Auto-migrate old format (free-text remote) to structured hosts
-        hosts, mounts, syncs = cls._migrate_to_hosts(hosts, mounts, syncs)
+        hosts, mounts, syncs = cls._migrate_to_hosts(
+            [HostConfig(**h) for h in raw.get("host", [])],
+            [MountConfig(**m) for m in raw.get("mount", [])],
+            [SyncConfig(**s) for s in raw.get("sync", [])],
+        )
+        return cls(
+            daemon=DaemonConfig(**raw.get("daemon", {})),
+            api=ApiConfig(**raw.get("api", {})),
+            notifications=NotificationsConfig(**raw.get("notifications", {})),
+            hosts=hosts,
+            mounts=mounts,
+            syncs=syncs,
+        )
 
-        # Auto-restore from backup if config was wiped but backup has mounts
-        if not mounts:
-            bak_path = path.with_suffix(".toml.bak")
-            if bak_path.exists():
-                try:
-                    with open(bak_path, "rb") as fh:
-                        bak_raw = tomllib.load(fh)
-                    bak_mounts = [MountConfig(**m) for m in bak_raw.get("mount", [])]
-                    if bak_mounts:
-                        log.warning(
-                            "Config at %s was wiped (0 mounts) but backup has %d mount(s) — auto-restoring",
-                            path, len(bak_mounts),
-                        )
-                        import shutil as _shutil
-                        _shutil.copyfile(bak_path, path)
-                        path.chmod(0o600)
-                        mounts = bak_mounts
-                        hosts = [HostConfig(**h) for h in bak_raw.get("host", [])]
-                        hosts, mounts, syncs = cls._migrate_to_hosts(hosts, mounts, syncs)
-                except Exception as e:
-                    log.error("Failed to restore from backup: %s", e)
+    @classmethod
+    def _restore(cls, path: Path, raw: dict[str, Any]) -> Optional["AppConfig"]:
+        """Return *raw* with the mounts and the missing tables of a backup of *path*, and save it.
 
-        obj = cls(daemon=daemon, api=api, notifications=notifications, hosts=hosts, mounts=mounts, syncs=syncs)
-        obj._path = path
-        return obj
+        save() writes config.bak. A config.toml.bak is read too. Returns None when no backup has mounts.
+        """
+        for backup in (path.with_suffix(".bak"), path.with_suffix(".toml.bak")):
+            try:
+                old = tomllib.loads(backup.read_text())
+                if not old.get("mount"):
+                    continue
+                config = cls._from_tables({**old, **raw, "mount": old["mount"]})
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, TypeError) as exc:
+                log.error("Cannot restore the backup %s: %s", backup, exc)
+                continue
+            log.warning(
+                "Config at %s has no mounts: restored %d mount(s) from %s. "
+                "To keep it without mounts, write no_mounts = true as its first line.",
+                path, len(config.mounts), backup,
+            )
+            config._path = path
+            try:
+                config.save()
+            except OSError as exc:
+                log.warning("Cannot write the restored config to %s: %s", path, exc)
+            return config
+        return None
 
     @classmethod
     def _migrate_to_hosts(

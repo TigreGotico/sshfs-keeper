@@ -513,7 +513,7 @@ async def api_delete_mount(name: str) -> JSONResponse:
 
     monitor.states.pop(name)
     cfg.mounts = [m for m in cfg.mounts if m.name != name]
-    cfg.save()
+    cfg.save(last_mount_deleted=not cfg.mounts)
     return _htmx_json({"name": name, "deleted": True}, toast=f"{name} deleted")
 
 

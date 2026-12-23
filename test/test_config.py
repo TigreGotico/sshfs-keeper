@@ -1,11 +1,12 @@
 """Unit tests for config loading."""
 
 import tempfile
+import tomllib
 from pathlib import Path
 
 import pytest
 
-from sshfs_keeper.config import AppConfig
+from sshfs_keeper.config import AppConfig, MountConfig
 
 
 SAMPLE_TOML = """
@@ -410,3 +411,81 @@ interval = 3600
 
     finally:
         path.unlink()
+
+
+# ------------------------------------------------------------------
+# Restore from the backup
+# ------------------------------------------------------------------
+
+BACKUP = """
+[api]
+api_key = "from-backup"
+port = 1111
+
+[[mount]]
+name = "nas"
+remote = "u@h:/p"
+local = "/mnt/nas"
+
+[[sync]]
+name = "s"
+source = "/a"
+target = "/b"
+"""
+
+
+@pytest.mark.parametrize("name", ["config.bak", "config.toml.bak"])
+@pytest.mark.parametrize("wiped", ["", "[daemon]\ncheck_interval = 7\n"], ids=["empty", "no-mounts"])
+def test_load_restores_a_file_without_mounts(tmp_path: Path, name: str, wiped: str) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(wiped)
+    (tmp_path / name).write_text(BACKUP)
+
+    loaded = AppConfig.load(path)
+    on_disk = tomllib.loads(path.read_text())
+    for mounts in ([m.name for m in loaded.mounts], [m["name"] for m in on_disk["mount"]]):
+        assert mounts == ["nas"]
+    assert (loaded.api.api_key, on_disk["api"]["api_key"]) == ("from-backup", "from-backup")
+    assert loaded.daemon.check_interval == on_disk["daemon"]["check_interval"] == (7 if wiped else 30)
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_load_restores_the_backup_that_save_writes(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    cfg = AppConfig(mounts=[MountConfig(name="nas", remote="u@h:/p", local="/mnt/nas")], _path=path)
+    cfg.save()
+    cfg.save()  # the second save keeps the first file as the backup
+    path.write_text("")
+    assert [m.name for m in AppConfig.load(path).mounts] == ["nas"]
+
+
+def test_a_table_of_the_file_wins_over_the_backup(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text('[api]\nport = 2222\n[[sync]]\nname = "kept"\nsource = "/c"\ntarget = "/d"\n')
+    (tmp_path / "config.bak").write_text(BACKUP)
+    loaded = AppConfig.load(path)
+    assert ([m.name for m in loaded.mounts], [s.name for s in loaded.syncs]) == (["nas"], ["kept"])
+    assert (loaded.api.port, loaded.api.api_key) == (2222, None)
+
+
+@pytest.mark.parametrize("bad", ["not toml !!!", '[[mount]]\nname = "x"\nunknown = 1\n'])
+def test_a_bad_backup_does_not_stop_the_load(tmp_path: Path, bad: str) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text("[api]\nport = 2222\n")
+    (tmp_path / "config.bak").write_text(bad)
+    loaded = AppConfig.load(path)
+    assert (loaded.mounts, loaded.api.port) == ([], 2222)
+
+
+def test_no_mounts_keeps_the_file_without_mounts(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text("no_mounts = true\n")
+    (tmp_path / "config.bak").write_text(BACKUP)
+    assert AppConfig.load(path).mounts == []
+
+
+def test_save_refuses_to_drop_the_mounts_of_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(BACKUP)
+    AppConfig(_path=path).save()
+    assert path.read_text() == BACKUP
