@@ -389,7 +389,7 @@ def _cmd_syncs(args: argparse.Namespace) -> None:
     try:
         resp = httpx.get(url, headers=headers, timeout=5)
         resp.raise_for_status()
-        syncs = resp.json()
+        syncs = resp.json()["syncs"]
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)

@@ -727,7 +727,7 @@ def test_cmd_syncs_prints_table(capsys) -> None:
     from types import SimpleNamespace
 
     fake_resp = MagicMock()
-    fake_resp.json.return_value = [
+    fake_resp.json.return_value = {"syncs": [
         {
             "name": "bak",
             "status": "ok",
@@ -736,7 +736,7 @@ def test_cmd_syncs_prints_table(capsys) -> None:
             "next_run_in": 120,
             "last_error": None,
         }
-    ]
+    ]}
     fake_resp.raise_for_status = MagicMock()
 
     with patch("httpx.get", return_value=fake_resp):
@@ -766,7 +766,7 @@ def test_cmd_syncs_no_jobs(capsys) -> None:
     from types import SimpleNamespace
 
     fake_resp = MagicMock()
-    fake_resp.json.return_value = []
+    fake_resp.json.return_value = {"syncs": []}
     fake_resp.raise_for_status = MagicMock()
 
     with patch("httpx.get", return_value=fake_resp):

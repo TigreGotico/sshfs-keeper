@@ -566,3 +566,15 @@ def test_listen_opens_each_address_of_the_host(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: found[1:2])
     with pytest.raises(OSError):
         _listen("name", 0)
+
+
+def test_syncs_prints_the_jobs_of_a_real_daemon(tmp_path: Path) -> None:
+    with _daemon(tmp_path) as (_, client):
+        port = client.base_url.port
+        assert client.post("/api/syncs", json={"name": "job", "source": "/a", "target": "/b", "enabled": False}).status_code == 200
+        listed = subprocess.run(
+            [sys.executable, "-m", "sshfs_keeper.main", "--port", str(port), "syncs"],
+            capture_output=True, text=True, timeout=60,
+        )
+    assert (listed.returncode, listed.stderr) == (0, "")
+    assert listed.stdout.splitlines()[2].split() == ["job", "idle", "0", "0", "\u2014"]
