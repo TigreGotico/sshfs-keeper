@@ -1,6 +1,7 @@
 """Tests for new features: notifications, metrics, SSE, CLI helpers, mount usage."""
 
 import asyncio
+import os
 import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -191,29 +192,21 @@ async def test_snapshot_usage_none_when_not_healthy() -> None:
 # mount.get_usage
 # ------------------------------------------------------------------
 
-def test_get_usage_returns_dict() -> None:
-    from sshfs_keeper.mount import get_usage
-    from types import SimpleNamespace
-
-    # 1 TB total (262144 blocks × 4 MiB), 40% free
-    fake_stat = SimpleNamespace(f_blocks=262144, f_frsize=4 * 1024 * 1024, f_bavail=104858)
-
-    with patch("sshfs_keeper.mount.os.statvfs", return_value=fake_stat):
-        result = get_usage("/mnt/nas")
-
-    assert result is not None
-    assert result["total_gb"] > 0
-    assert result["free_gb"] < result["total_gb"]
-    assert 0 <= result["percent_used"] <= 100
-
-
-def test_get_usage_returns_none_on_error() -> None:
+async def test_get_usage_agrees_with_the_filesystem(tmp_path: Path) -> None:
     from sshfs_keeper.mount import get_usage
 
-    with patch("sshfs_keeper.mount.os.statvfs", side_effect=OSError("stale")):
-        result = get_usage("/mnt/nas")
+    usage = await get_usage(str(tmp_path))
+    st = os.statvfs(tmp_path)
+    assert usage is not None
+    assert usage["total_gb"] == round(st.f_blocks * st.f_frsize / 1024 ** 3, 2)
+    assert usage["free_gb"] == pytest.approx(st.f_bavail * st.f_frsize / 1024 ** 3, abs=1)
+    assert 0 <= usage["percent_used"] <= 100
 
-    assert result is None
+
+async def test_get_usage_is_none_without_an_answer(tmp_path: Path) -> None:
+    from sshfs_keeper.mount import get_usage
+
+    assert await get_usage(str(tmp_path / "missing")) is None
 
 
 # ------------------------------------------------------------------
@@ -710,7 +703,7 @@ async def test_mount_point_that_cannot_be_created_is_an_error(tmp_path: Path, to
     monitor = Monitor(AppConfig(daemon=DaemonConfig(remount_delay=0), mounts=[cfg]))
 
     with patch("asyncio.create_subprocess_exec", new=AsyncMock()) as run:
-        await monitor._check_all()
+        await asyncio.gather(*map(monitor._check_one, monitor.states.values()))
 
     run.assert_not_called()
     assert monitor.states["nas"].status == MountStatus.ERROR

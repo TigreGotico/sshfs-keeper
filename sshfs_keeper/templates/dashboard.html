@@ -866,7 +866,7 @@
           <option value="lsyncd">lsyncd — one pass at each run (requires lsyncd 2.3.0 or later)</option>
           <option value="rclone">rclone — for S3, Google Drive, Dropbox, or cloud storage</option>
         </select>
-        <span class="hint">rsync is the right choice for most situations. rclone is needed for cloud storage.</span>
+        <span class="hint">rsync is the right choice for most situations. rclone is needed for cloud storage. lsyncd and rclone ignore the extra flags and delete files at the target that are not in the source.</span>
       </div>
       <div class="field">
         <label>Extra flags <span style="color:#94a3b8;font-weight:400">(optional)</span></label>

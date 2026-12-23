@@ -1,17 +1,21 @@
 """Directory mirroring — runs rsync or lsyncd jobs on a per-job interval."""
 
 import asyncio
+import contextlib
+import hashlib
 import logging
 import re
 import tempfile
 import time
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from sshfs_keeper.args import check_operand, quote_lua, quote_rsh
-from sshfs_keeper.process import child_process
+from sshfs_keeper.config import CONFIG_DIR
+from sshfs_keeper.process import Tasks, child_process
 
 if TYPE_CHECKING:
     from sshfs_keeper.config import DaemonConfig
@@ -243,6 +247,36 @@ def _parse_stats(output: str) -> tuple[Optional[int], Optional[int]]:
     return bytes_sent, files_transferred
 
 
+@contextlib.contextmanager
+def _pair_lock(source: str, target: str) -> Iterator[int]:
+    """Hold the lock of one source and target. Yields the file descriptor for the sync command.
+
+    The command inherits the lock, so it stays held when the daemon is killed and the command runs on.
+
+    Raises:
+        RuntimeError: When a sync of the same source and target runs.
+    """
+    import fcntl  # not on Windows, where install-service still imports this module
+
+    folder = CONFIG_DIR / "locks"
+    folder.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(f"{source}\0{target}".encode()).hexdigest()[:32]
+    with open(folder / name, "w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("a sync of the same source and target still runs") from None
+        yield fh.fileno()
+
+
+@contextlib.asynccontextmanager
+async def _start(cfg: "SyncConfig", cmd: list[str]) -> AsyncIterator[asyncio.subprocess.Process]:  # type: ignore[name-defined]
+    """Run *cmd* while the lock of its source and target is held."""
+    with _pair_lock(cfg.source, cfg.target) as lock:
+        async with child_process(*cmd, group=True, pass_fds=(lock,)) as proc:
+            yield proc
+
+
 class SyncManager:
     """Runs rsync jobs on their configured intervals.
 
@@ -264,6 +298,7 @@ class SyncManager:
         self._backoff_base: int = daemon_cfg.backoff_base if daemon_cfg else 60
         self._running = False
         self._task: Optional[asyncio.Task] = None  # type: ignore[type-arg]
+        self._jobs = Tasks()
 
     async def start(self) -> None:
         self._running = True
@@ -282,6 +317,7 @@ class SyncManager:
                 await self._task
             except asyncio.CancelledError:
                 pass
+        await self._jobs.stop()
 
     async def trigger(self, name: str) -> bool:
         """Manually trigger a sync job immediately. Returns True if it ran."""
@@ -328,9 +364,9 @@ class SyncManager:
     async def _loop(self) -> None:
         while self._running:
             now = time.time()
-            due = [s for s in self.states.values() if s.config.enabled and now >= s._next_run]
-            if due:
-                await asyncio.gather(*[self._run_job(s) for s in due], return_exceptions=True)
+            for state in self.states.values():
+                if state.config.enabled and now >= state._next_run:
+                    self._jobs.start(self._run_job, state)  # a long job does not delay the others
             await asyncio.sleep(5)
 
     async def _run_job(self, state: SyncState) -> None:
@@ -418,7 +454,7 @@ class SyncManager:
             else:
                 cmd, _tmp = _build_rsync_cmd(target_cfg), None
 
-            async with child_process(*cmd) as proc:
+            async with _start(target_cfg, cmd) as proc:
                 if idx == 0:
                     state.started_at = start
                 state.last_progress = ""
@@ -466,9 +502,9 @@ class SyncManager:
 
                 assert proc.stdout is not None
                 assert proc.stderr is not None
-                async with asyncio.timeout(3600):
-                    await asyncio.gather(_drain(proc.stdout, stdout_lines), _drain(proc.stderr, stderr_lines))
-                    await proc.wait()
+                # No time limit: a large file can take hours, and a run that is stopped starts it again.
+                await asyncio.gather(_drain(proc.stdout, stdout_lines), _drain(proc.stderr, stderr_lines))
+                await proc.wait()
 
                 if proc.returncode in _SOFT_EXIT_CODES:
                     combined_stdout = "\n".join(stdout_lines)
@@ -481,9 +517,6 @@ class SyncManager:
                     log.warning("[sync:%s] target %d/%d failed (exit %d): %s", target_cfg.name, idx + 1, total, proc.returncode, last_err)
                     return None
 
-        except asyncio.TimeoutError:
-            log.warning("[sync:%s] target %d/%d timed out after 1h", target_cfg.name, idx + 1, total)
-            return None
         except Exception as exc:
             log.warning("[sync:%s] target %d/%d error: %s", target_cfg.name, idx + 1, total, exc)
             return None
