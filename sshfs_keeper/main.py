@@ -183,6 +183,7 @@ async def _run(config: AppConfig) -> None:
     await server_task
     await monitor.stop()
     await sync_manager.stop()
+    await transfer_manager.stop()
 
 
 def _do_reload(config: AppConfig, monitor: Monitor) -> None:

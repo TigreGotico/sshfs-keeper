@@ -117,10 +117,10 @@ def test_is_autofs_managed_oserror() -> None:
 # ------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_mount_rclone_invokes_rclone() -> None:
+async def test_mount_rclone_invokes_rclone(tmp_path: Path) -> None:
     from sshfs_keeper.mount import mount as do_mount
 
-    cfg = MountConfig(name="cloud", remote="miro@host:/data", local="/mnt/cloud", mount_tool="rclone")
+    cfg = MountConfig(name="cloud", remote="miro@host:/data", local=str(tmp_path / "m"), mount_tool="rclone")
     mock_proc = AsyncMock()
     mock_proc.returncode = 0
     mock_proc.communicate = AsyncMock(return_value=(b"", b""))
@@ -141,10 +141,10 @@ async def test_mount_rclone_invokes_rclone() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mount_sshfs_still_works() -> None:
+async def test_mount_sshfs_still_works(tmp_path: Path) -> None:
     from sshfs_keeper.mount import mount as do_mount
 
-    cfg = MountConfig(name="nas", remote="u@h:/p", local="/mnt/nas", mount_tool="sshfs")
+    cfg = MountConfig(name="nas", remote="u@h:/p", local=str(tmp_path / "m"), mount_tool="sshfs")
     mock_proc = AsyncMock()
     mock_proc.returncode = 0
     mock_proc.communicate = AsyncMock(return_value=(b"", b""))

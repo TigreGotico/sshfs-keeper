@@ -14,6 +14,8 @@ log = logging.getLogger(__name__)
 
 _MAX_HISTORY = 50
 _MAX_OUTPUT_LINES = 200
+_STOP_TIMEOUT = 5
+"""Seconds that a transfer gets to end after SIGTERM."""
 
 
 class TransferStatus(str, Enum):
@@ -129,6 +131,7 @@ class TransferManager:
     def __init__(self, persist_path: Optional[Path] = None) -> None:
         self._transfers: dict[str, TransferState] = {}
         self._history: list[str] = []  # newest-first list of IDs
+        self._tasks: dict[asyncio.Task[None], TransferState] = {}
         self._persist_path = persist_path
         if persist_path:
             self._load_from_disk()
@@ -270,7 +273,7 @@ class TransferManager:
             self._transfers.pop(old, None)
 
         self._save_to_disk()
-        asyncio.create_task(self._run(state), name=f"transfer-{tid}")
+        self._launch(state)
         return tid
 
     async def resume(self, tid: str) -> bool:
@@ -300,7 +303,7 @@ class TransferManager:
             self._history.remove(tid)
         self._history.insert(0, tid)
         self._save_to_disk()
-        asyncio.create_task(self._run(state), name=f"transfer-{tid}")
+        self._launch(state)
         return True
 
     async def cancel(self, tid: str) -> bool:
@@ -328,9 +331,39 @@ class TransferManager:
         self._save_to_disk()
         return True
 
+    async def stop(self) -> None:
+        """Interrupt the active transfers and wait until their processes end.
+
+        Cancelling a task while asyncio starts its process can block forever,
+        so each task ends by itself after its process gets SIGTERM.
+        """
+        for state in self._tasks.values():
+            if state.status in (TransferStatus.PENDING, TransferStatus.RUNNING):
+                state.status = TransferStatus.INTERRUPTED
+                state.error = "Daemon stopped while transfer was in progress"
+                state.ended_at = time.time()
+            if state._proc and state._proc.returncode is None:
+                state._proc.terminate()
+        if self._tasks:
+            _, late = await asyncio.wait(list(self._tasks), timeout=_STOP_TIMEOUT)
+            for task in late:
+                proc = self._tasks[task]._proc
+                if proc and proc.returncode is None:
+                    proc.kill()
+                task.cancel()
+        self._save_to_disk()
+
     # ------------------------------------------------------------------
 
+    def _launch(self, state: TransferState) -> None:
+        state._proc = None
+        task = asyncio.create_task(self._run(state), name=f"transfer-{state.id}")
+        self._tasks[task] = state
+        task.add_done_callback(self._tasks.pop)
+
     async def _run(self, state: TransferState) -> None:
+        if state.status != TransferStatus.PENDING:
+            return  # cancelled or interrupted before the start
         state.status = TransferStatus.RUNNING
         state.started_at = time.time()
 
@@ -357,6 +390,8 @@ class TransferManager:
                 stderr=asyncio.subprocess.PIPE,
             )
             state._proc = proc
+            if state.status != TransferStatus.RUNNING and proc.returncode is None:
+                proc.terminate()  # cancelled or interrupted while the process started
 
             async def _drain(stream: object) -> None:
                 """Read stream chunks (split on \\n or \\r) into state.
@@ -401,7 +436,7 @@ class TransferManager:
                             state.output.pop(0)
                         if "%" in line or "xfr#" in line or "Transferred" in line:
                             state.last_progress = line
-                        if state.status == TransferStatus.CANCELLED:
+                        if state.status != TransferStatus.RUNNING:
                             return
                 # flush remainder
                 if buf:
@@ -414,7 +449,7 @@ class TransferManager:
             await asyncio.gather(_drain(proc.stdout), _drain(proc.stderr))
             await proc.wait()
 
-            if state.status == TransferStatus.CANCELLED:
+            if state.status != TransferStatus.RUNNING:
                 return
 
             # rsync exit 24 = "vanished source files" — treated as success

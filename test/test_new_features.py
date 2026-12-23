@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -652,11 +653,11 @@ async def test_unmount_returns_false_when_all_fail() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mount_sshfs_failure() -> None:
+async def test_mount_sshfs_failure(tmp_path: Path) -> None:
     from sshfs_keeper.mount import mount
     from sshfs_keeper.config import MountConfig
 
-    cfg = MountConfig(name="nas", remote="u@h:/p", local="/mnt/nas")
+    cfg = MountConfig(name="nas", remote="u@h:/p", local=str(tmp_path / "m"))
     mock_proc = AsyncMock()
     mock_proc.returncode = 1
     mock_proc.communicate = AsyncMock(return_value=(b"", b"Connection refused"))
@@ -666,30 +667,30 @@ async def test_mount_sshfs_failure() -> None:
 
     ok, err = result
     assert ok is False
-    assert err
+    assert err == "Connection refused"
 
 
 @pytest.mark.asyncio
-async def test_mount_sshfs_file_not_found() -> None:
+async def test_mount_sshfs_file_not_found(tmp_path: Path) -> None:
     from sshfs_keeper.mount import mount
     from sshfs_keeper.config import MountConfig
 
-    cfg = MountConfig(name="nas", remote="u@h:/p", local="/mnt/nas")
+    cfg = MountConfig(name="nas", remote="u@h:/p", local=str(tmp_path / "m"))
 
     with patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError):
         result = await mount(cfg)
 
     ok, err = result
     assert ok is False
-    assert err
+    assert "sshfs not found" in err
 
 
 @pytest.mark.asyncio
-async def test_mount_rclone_failure() -> None:
+async def test_mount_rclone_failure(tmp_path: Path) -> None:
     from sshfs_keeper.mount import mount
     from sshfs_keeper.config import MountConfig
 
-    cfg = MountConfig(name="cloud", remote="u@h:/p", local="/mnt/cloud", mount_tool="rclone")
+    cfg = MountConfig(name="cloud", remote="u@h:/p", local=str(tmp_path / "m"), mount_tool="rclone")
     mock_proc = AsyncMock()
     mock_proc.returncode = 1
     mock_proc.communicate = AsyncMock(return_value=(b"", b"rclone error"))
@@ -699,7 +700,22 @@ async def test_mount_rclone_failure() -> None:
 
     ok, err = result
     assert ok is False
-    assert err
+    assert err == "rclone: rclone error"
+
+
+@pytest.mark.parametrize("tool", ["sshfs", "rclone"])
+async def test_mount_point_that_cannot_be_created_is_an_error(tmp_path: Path, tool: str) -> None:
+    (tmp_path / "file").touch()
+    cfg = MountConfig(name="nas", remote="u@h:/p", local=str(tmp_path / "file" / "m"), mount_tool=tool)
+    monitor = Monitor(AppConfig(daemon=DaemonConfig(remount_delay=0), mounts=[cfg]))
+
+    with patch("asyncio.create_subprocess_exec", new=AsyncMock()) as run:
+        await monitor._check_all()
+
+    run.assert_not_called()
+    assert monitor.states["nas"].status == MountStatus.ERROR
+    assert monitor.states["nas"].retry_count == 1
+    assert "cannot create mount point" in monitor.states["nas"].last_error
 
 
 # ------------------------------------------------------------------
