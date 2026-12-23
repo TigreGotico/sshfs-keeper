@@ -31,9 +31,9 @@ while kill -0 $! 2>/dev/null; do wait; done
 
 # The first process ends on SIGTERM. Its child ignores SIGTERM and stays in the group.
 LEAVES_A_CHILD = """#!/bin/sh
+trap "exit 20" TERM
 (trap "" TERM; exec sleep 60) >/dev/null 2>&1 &
 echo $$ $! >> "{pids}"
-trap "exit 20" TERM
 while :; do sleep 0.1; done
 """
 
@@ -87,6 +87,19 @@ async def _all_end(pids: Path) -> bool:
     return False
 
 
+def _advance(seconds: float) -> None:
+    loop = asyncio.get_running_loop()
+    clock = loop.time
+    loop.time = lambda: clock() + seconds  # type: ignore[method-assign]
+
+
+async def _wait_for(condition: Callable[[], object]) -> None:
+    end = time.monotonic() + 20
+    while not condition():
+        assert time.monotonic() < end, "time limit"
+        await asyncio.sleep(0.01)
+
+
 def _sync_manager() -> SyncManager:
     return SyncManager({"j": SyncState(config=SyncConfig(name="j", source="/s", target="/d"))})
 
@@ -119,20 +132,56 @@ async def test_stop_ends_the_process_at_any_point(
     assert await _all_end(pids)
 
 
-@pytest.mark.parametrize("script", [IGNORES_SIGTERM, LEAVES_A_CHILD, HAS_LEFT_A_CHILD])
-async def test_stop_kills_each_process_of_a_sync(
-    install: Callable[[str], Path], monkeypatch: pytest.MonkeyPatch, script: str,
+@pytest.mark.parametrize(
+    ("script", "ends_on_sigterm"),
+    [(IGNORES_SIGTERM, False), (LEAVES_A_CHILD, False), (HAS_LEFT_A_CHILD, True)],
+    ids=["ignores", "leaves-a-child", "has-left-a-child"],
+)
+async def test_stop_kills_each_process_of_a_sync_after_five_seconds(
+    install: Callable[[str], Path], script: str, ends_on_sigterm: bool,
 ) -> None:
-    monkeypatch.setattr(process_module, "END_TIMEOUT", 0.2, raising=False)
-    monkeypatch.setattr(process_module, "_END_TIMEOUT", 0.2, raising=False)
     pids = install(script)
-    await _stop_at(_sync_manager(), pids, None)
+    manager = _sync_manager()
+    await manager.start()
+    await _wait_for(lambda: pids.read_text().endswith("\n"))
+    await asyncio.sleep(0.1)  # the shell sets its trap
+    stop = asyncio.create_task(manager.stop())
+    await asyncio.sleep(0.1)
+    _advance(4)
+    await asyncio.sleep(0.2)
+    assert stop.done() is ends_on_sigterm
+    _advance(1)
+    async with asyncio.timeout(20):
+        await stop
     assert await _all_end(pids)
 
 
 async def test_stop_before_the_start_does_nothing(tmp_path: Path) -> None:
     await _sync_manager().stop()
     await _monitor(tmp_path).stop()
+
+
+@pytest.mark.parametrize("program", [None, "#!/bin/sh\nexit 127\n"], ids=["missing", "broken"])
+async def test_a_probe_that_cannot_run_does_not_unmount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, program: str | None,
+) -> None:
+    """An upgrade can replace the Python of the running daemon."""
+    monitor = _monitor(tmp_path)
+    state = monitor.states["m"]
+    state.status = MountStatus.HEALTHY
+    python = tmp_path / "python"
+    if program:
+        python.write_text(program)
+        python.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(python))
+    monkeypatch.setattr(mount_module, "_parse_proc_mounts", lambda: {state.config.local})
+    unmounts: list[MountConfig] = []
+    monkeypatch.setattr(mount_module, "unmount", unmounts.append)
+    with pytest.raises(mount_module.ProbeError):
+        await monitor._check_one(state)
+    assert (unmounts, state.status) == ([], MountStatus.HEALTHY)
+    [snapshot] = await monitor.get_snapshot()
+    assert snapshot["usage"] is None
 
 
 async def test_a_cancelled_mount_command_leaves_its_group_alone(install: Callable[[str], Path]) -> None:
@@ -155,19 +204,6 @@ async def test_a_cancelled_mount_command_leaves_its_group_alone(install: Callabl
 # ------------------------------------------------------------------
 # Time limits. The clock of the event loop jumps, so no test waits for a limit.
 # ------------------------------------------------------------------
-
-def _advance(seconds: float) -> None:
-    loop = asyncio.get_running_loop()
-    clock = loop.time
-    loop.time = lambda: clock() + seconds  # type: ignore[method-assign]
-
-
-async def _wait_for(condition: Callable[[], object]) -> None:
-    end = time.monotonic() + 20
-    while not condition():
-        assert time.monotonic() < end, "time limit"
-        await asyncio.sleep(0.01)
-
 
 # Runs until the test makes the file "done"
 UNTIL_DONE = """#!/bin/sh
@@ -218,7 +254,7 @@ async def test_a_mounted_path_has_ten_seconds_to_answer(
 ) -> None:
     """The probe is a process of its own: a frozen mount can keep the process that asks it from exiting."""
     pids = install(UNTIL_DONE + "echo 4096 262144 131072\n")
-    monkeypatch.setattr(mount_module.sys, "executable", str(pids.parent / "sshfs"))
+    monkeypatch.setattr(sys, "executable", str(pids.parent / "sshfs"))
     ended, task = await _ends_after(mount_module.get_usage("/mnt/m"), pids, seconds)
     assert ended is not in_time
     Path(f"{pids}.done").touch()

@@ -97,27 +97,51 @@ def _parse_mounts_macos() -> set[str]:
     return mounted
 
 
+_PROBE = """
+import os, sys
+try:
+    s = os.statvfs(sys.argv[1])
+    print(s.f_frsize, s.f_blocks, s.f_bavail)
+except OSError:
+    pass
+"""
+
+
+class ProbeError(Exception):
+    """The program that asks a mount for an answer did not run."""
+
+
 async def _statvfs(path: str) -> Optional[tuple[int, int, int]]:
     """Return the block size, the total and the available blocks of *path*, or None when it does not answer.
 
     A frozen mount can hold a thread in the kernel, where no signal ends it, and the
     process of that thread cannot exit. So a child process makes the call.
+
+    Raises:
+        ProbeError: When the child process cannot run. That says nothing about the mount.
     """
-    code = "import os, sys; s = os.statvfs(sys.argv[1]); print(s.f_frsize, s.f_blocks, s.f_bavail)"
-    cmd = (sys.executable, "-I", "-S", "-c", code, path)
+    cmd = (sys.executable, "-I", "-S", "-c", _PROBE, path)
     try:
         async with child_process(*cmd, group=False, end_timeout=0) as proc, asyncio.timeout(PROBE_TIMEOUT):
             stdout, _ = await proc.communicate()
     except TimeoutError:
         return None
+    except OSError as exc:
+        raise ProbeError(f"cannot start the probe of {path}: {exc}") from exc
     if proc.returncode != 0:
+        raise ProbeError(f"the probe of {path} ended with status {proc.returncode}")
+    if not stdout.strip():
         return None
     size, blocks, available = map(int, stdout.split())
     return size, blocks, available
 
 
 async def is_healthy(cfg: MountConfig) -> bool:
-    """Return True if the mount is listed AND accessible."""
+    """Return True if the mount is listed AND accessible.
+
+    Raises:
+        ProbeError: When the check cannot run. A live mount must not be unmounted for that.
+    """
     if cfg.local not in _parse_proc_mounts():
         return False
     return await _statvfs(cfg.local) is not None
@@ -160,7 +184,11 @@ async def get_usage(local_path: str) -> Optional[dict[str, float]]:
         Dict with keys ``total_gb``, ``used_gb``, ``free_gb``, ``percent_used``,
         or ``None`` if the mount does not answer within PROBE_TIMEOUT.
     """
-    answer = await _statvfs(local_path)
+    try:
+        answer = await _statvfs(local_path)
+    except ProbeError as exc:
+        log.warning("%s", exc)
+        return None
     if answer is None:
         return None
     size, blocks, available = answer
