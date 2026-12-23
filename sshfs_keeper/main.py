@@ -18,7 +18,7 @@ import psutil
 import uvicorn
 
 from sshfs_keeper.access import warn_if_exposed
-from sshfs_keeper.config import AppConfig, CONFIG_DIR, read_tables
+from sshfs_keeper.config import AppConfig, CONFIG_DIR, find_file, read_tables
 from sshfs_keeper.monitor import Monitor, MountState
 from sshfs_keeper.sync import SyncManager, SyncState
 from sshfs_keeper.transfer import TransferManager
@@ -235,10 +235,11 @@ def _do_reload(config: AppConfig, monitor: Monitor, sync_manager: SyncManager) -
     """
     log = logging.getLogger(__name__)
     try:
-        if config._path and not read_tables(config._path):
-            log.warning("Config reload failed: %s is missing or empty", config._path)
+        path = config._path or find_file()
+        if not read_tables(path):
+            log.warning("Config reload failed: %s is missing or empty", path)
             return
-        fresh = AppConfig.load(config._path)
+        fresh = AppConfig.load(path)
     except Exception as exc:
         log.warning("Config reload failed: %s", exc)
         return

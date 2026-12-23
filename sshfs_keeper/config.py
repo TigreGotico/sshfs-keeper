@@ -19,6 +19,11 @@ CONFIG_SEARCH_PATHS = [
 ]
 
 
+def find_file() -> Path:
+    """Return the first search path that exists, or the first one of all."""
+    return next((p for p in CONFIG_SEARCH_PATHS if p.exists()), CONFIG_SEARCH_PATHS[0])
+
+
 def read_tables(path: Path) -> dict[str, Any]:
     """Return the content of a TOML file, or an empty dict when it does not exist."""
     try:
@@ -344,7 +349,7 @@ class AppConfig:
         the user wants, so nothing is added to it.
         """
         if path is None:
-            path = next((p for p in CONFIG_SEARCH_PATHS if p.exists()), CONFIG_SEARCH_PATHS[0])
+            path = find_file()
 
         raw = read_tables(path)
         if not raw:
@@ -353,7 +358,7 @@ class AppConfig:
                 return restored
             if not path.exists():
                 log.warning("No config file found; using defaults with no mounts.")
-                return cls(_path=path)
+                return cls()
 
         log.info("Loading config from %s", path)
         if raw and not raw.get("mount"):

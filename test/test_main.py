@@ -287,6 +287,20 @@ def test_a_reload_restores_nothing_after_a_start_without_a_file(
     assert file.read_text() == ""
 
 
+def test_a_reload_finds_the_second_search_path_after_a_start_without_a_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, local = tmp_path / "home.toml", tmp_path / "config.toml"
+    monkeypatch.setattr("sshfs_keeper.config.CONFIG_SEARCH_PATHS", [home, local])
+    config = AppConfig.load()
+    local.write_text(f'[[mount]]\nname = "m"\nremote = "u@h:/p"\nlocal = "{tmp_path}/m"\n')
+    monitor = Monitor(config)
+    _do_reload(config, monitor, SyncManager({}))
+    config.save()
+    assert list(monitor.states) == ["m"]
+    assert (home.exists(), "[[mount]]" in local.read_text()) == (False, True)
+
+
 def test_a_reload_does_not_restore_a_removed_last_mount(tmp_path: Path) -> None:
     m = _make_monitor_for_reload()
     m._cfg._path = tmp_path / "config.toml"
