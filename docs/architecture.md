@@ -1,134 +1,102 @@
 # Architecture
+<!-- agent-hint
+covers: how the daemon checks mounts, runs sync jobs and reloads the file
+source: sshfs_keeper/main.py, sshfs_keeper/monitor.py, sshfs_keeper/mount.py, sshfs_keeper/sync.py
+generated: no
+verify: HOME=$(mktemp -d) python3 -W ignore -c 'import re,sys,pathlib as P;from sshfs_keeper import api,main,overlap as OV,mount as MT,process as PR;from sshfs_keeper.config import AppConfig as A;from sshfs_keeper.monitor import Monitor;from sshfs_keeper.sync import SyncManager as Y,SyncState as Z;from starlette.testclient import TestClient as T;t=open("docs/architecture.md").read().split("--"+">",1)[1];f=P.Path.home()/"c.toml";W=lambda r,k,x:f.write_text(f"""[api]\napi_key="{k}"\n[daemon]\nmax_retries={r}\n[[host]]\nname="{k}"\nhostname="{k}"\nuser="u"\n"""+"".join(f"""[[mount]]\nname="{n}"\nremote="u@h:/{k}"\nlocal="/x/{n}"\n""" for n in x)+f"""[[sync]]\nname="s"\nsource="/a"\ntarget="/{k}"\n""");W(1,"k","ab");c=A.load(f);m=Monitor(c);s=Y({"s":Z(config=c.syncs[0])},c.daemon);api.setup(m,c,s);m.states["b"].retry_count=7;W(2,"n","bc");main._do_reload(c,m,s);f.rename(f.with_suffix(".x"));main._do_reload(c,m,s);f.with_suffix(".x").rename(f);q=T(api.app,base_url="http://localhost",headers={"X-API-Key":"n"});r=[q.post("/api/"+u+"/disable").status_code for u in ("mounts/b","mounts/c","syncs/s")];d=A.load(f);e=P.Path.home()/".config/sshfs-keeper/config.toml";e.parent.mkdir(parents=True);E=A.load();E2=A.load(f.with_name("no.toml"));ME=Monitor(E);e.with_suffix(".bak").write_text(f.read_text());main._do_reload(E,ME,Y({}));nb=bool(E.mounts or E.syncs or ME.states or e.exists()) or "not valid, nothing changes" not in t;e.write_text(f.read_text());main._do_reload(E,ME,Y({}));main._do_reload(E2,Monitor(E2),Y({}));nb=nb or not E.mounts or set(ME.states)!={x.name for x in E.mounts} or not E2.mounts or "does not look at the path of `-c`" not in t;L=[("","/a")];h=OV.hold(L);h.__enter__();lk=OV.in_use()!=L;h.__exit__(None,None,None);lk=lk or OV.in_use()!=[];F=set(re.findall("sshfs_keeper/[a-z_]+[.]py",t));G={str(x) for x in P.Path("sshfs_keeper").glob("[a-z]*.py")};B=[F!=G,{n:v.config.remote for n,v in m.states.items()}!={"b":"u@h:/n","c":"u@h:/n"},m.states["b"].retry_count!=7,r!=[200]*3,[x.enabled for x in d.mounts+d.syncs]!=[False]*3,s.states["s"].config.target!="/n",nb,lk,(m._cfg.daemon.max_retries,s._max_retries)!=(2,1),"n" not in [h.name for h in c.hosts],f"mount command has {MT.MOUNT_TIMEOUT} seconds" not in t,f"answers in {MT.PROBE_TIMEOUT} seconds" not in t,f"end in {PR.END_TIMEOUT} seconds" not in t,"KillMode=process" not in open("systemd/sshfs-keeper.service").read()];sys.exit(repr(B) if any(B) else 0)'
+see: index.md
+-->
 
-## Components
+One Python process runs a mount monitor, a sync scheduler and a web server in one asyncio loop.
 
-```
-main.py (_run)
-├── Monitor              : health-check loop, remount, SSE event emission
-├── SyncManager          : interval-based sync jobs
-└── FastAPI (uvicorn)    : REST API + dashboard + SSE broker
-        └── api.py       : wires Monitor and SyncManager via setup()
-```
+| File | Content |
+| :--- | :--- |
+| `sshfs_keeper/main.py` | Command line, start, stop and reload. |
+| `sshfs_keeper/monitor.py` | Mount checks, remount and backoff. |
+| `sshfs_keeper/mount.py` | sshfs, rclone and unmount commands. |
+| `sshfs_keeper/sync.py` | Sync jobs. |
+| `sshfs_keeper/overlap.py` | Which files the running sync jobs use. |
+| `sshfs_keeper/process.py` | Child processes, and how they end. |
+| `sshfs_keeper/transfer.py` | One-time transfers. |
+| `sshfs_keeper/access.py` | API key, `Host` and `Origin` checks, before each route. |
+| `sshfs_keeper/api.py` | Routes and dashboard. |
+| `sshfs_keeper/args.py` | Quoting of the values that go to other programs. |
+| `sshfs_keeper/config.py` | Load, save and validate `config.toml`. |
+| `sshfs_keeper/metrics.py`, `sshfs_keeper/notify.py` | Prometheus text and webhooks. |
 
-All three subsystems run as `asyncio.Task`s in the same event loop (`_run`, main.py:97).
+## Mount checks
 
-### AppConfig (`config.py:84`)
-
-Loaded once at startup by `AppConfig.load` (config.py:242). Searched in order:
-
-1. `~/.config/sshfs-keeper/config.toml`
-2. `./config.toml`
-
-Holds `DaemonConfig`, `ApiConfig`, `NotificationsConfig`, and lists of `MountConfig` and `SyncConfig`. Mutated in-place by API write endpoints; saved to disk via `AppConfig.save` (config.py:93).
-
-### Monitor (`monitor.py:39`)
-
-Owns a `dict[str, MountState]` keyed by mount name. Runs `_loop` (monitor.py:134) as `asyncio.Task` named `"sshfs-monitor"`.
-
-Each loop iteration calls `_check_all` (monitor.py:139), which `asyncio.gather`s one `_check_one` coroutine per mount, then sleeps `check_interval` seconds.
-
-### SyncManager (`sync.py:207`)
-
-Owns a `dict[str, SyncState]` keyed by job name. Runs `_loop` (sync.py:281) as `asyncio.Task` named `"sync-manager"`.
-
-Loop polls every 5 seconds, collects jobs whose `_next_run <= now`, and `asyncio.gather`s `_run_job` for each due job. Jobs are staggered by 5 s at startup (`SyncManager.start`, sync.py:229).
-
-### FastAPI / api.py
-
-Module-level singletons `_monitor`, `_config`, `_sync_manager` are set by `api.setup` (api.py:48) before uvicorn starts. All route handlers access them via `_get_monitor()`, `_get_config()`, `_get_sync_manager()` guard functions.
-
----
-
-## Startup sequence
-
-1. `main()` parses CLI, calls `_cmd_start` (main.py:200).
-2. `AppConfig.load` reads TOML, validates, or exits with errors.
-3. `Monitor` and `SyncManager` instances created; `api.setup()` wires them and registers `_broadcast_event` as an SSE listener.
-4. `await monitor.start()` → background task begins first health-check round.
-5. `await sync_manager.start()` → background task schedules first sync pass.
-6. `uvicorn.Server.serve()` started as `asyncio.Task` named `"uvicorn"`.
-7. Signal handlers registered: `SIGTERM`/`SIGINT` → `stop_event.set()`; `SIGHUP` → `reload_event.set()`.
-8. `stop_event.wait()` blocks until shutdown signal.
-9. On shutdown: reload watcher cancelled, uvicorn signalled (`server.should_exit = True`), monitor and sync manager stopped gracefully.
-
-Signal handling (`_run`, main.py:97), signal registration at `main.py:121`.
-
----
-
-## Mount lifecycle
-
-```
-UNMOUNTED ──────────────────────────────────────────────┐
-    │  (remount attempt)                                  │
-    ▼                                                     │
-MOUNTING ──► HEALTHY  (on success)                        │
-    │                                                     │
-    ▼ (on failure)                                        │
- ERROR                                                    │
-    │  retry_count >= max_retries?                        │
-    ├── No  ──► wait remount_delay → MOUNTING (retry)     │
-    └── Yes ──► backoff_until = now + backoff_base*2^n   │
-                (stays in ERROR; backoff checked each loop)
+```mermaid
+flowchart TD
+    A[check] --> B{enabled?}
+    B -- no --> D[disabled]
+    B -- yes --> C{listed in the mount table and readable?}
+    C -- yes --> H[healthy]
+    C -- "listed, not readable" --> S[stale: force unmount]
+    C -- "not listed" --> U[unmounted]
+    S --> W{in backoff?}
+    U --> W
+    W -- no --> M[mount]
+    M -- success --> H
+    M -- failure --> E[error]
 ```
 
-**Stale mount detection** (`_check_one` (monitor.py:143)): if `is_healthy` returns `False` but the path is present in `/proc/mounts` (or `mount` on macOS), the mount is `STALE`. `unmount()` is called before the remount attempt.
+A path is readable when `statvfs` answers in 10 seconds. A separate process asks, and it has 10 seconds of its own to start.
+When that process does not run, the check says nothing about the mount: the daemon writes the reason to `last_error` and changes nothing else.
+A mount command has 120 seconds, then the daemon ends it. Each mount has its own check, so a slow host does not delay the others.
+A failed sshfs command can leave its `ssh` process behind. See [issue #15](https://github.com/TigreGotico/sshfs-keeper/issues/15).
 
-**autofs skip**: `is_autofs_managed` (mount.py:26) checks `/proc/mounts` for an `autofs` entry covering `local` or any parent; if found, status is set to `HEALTHY` and no remount is attempted.
+When the daemon cannot make the mount point, the mount gets the status `error` with the reason.
+On Linux, the daemon marks a path under an autofs mount as healthy, and leaves it to autofs.
+An unmount uses `fusermount3 -uz` or `fusermount -uz` on Linux, and `umount -f` or `diskutil` on macOS.
 
-**Health check** (`is_healthy` (mount.py:105)): checks `/proc/mounts` membership AND calls `os.statvfs` via `_probe_path` (10 s timeout in a thread-pool executor). Both must succeed for `HEALTHY`.
+## Sync jobs
 
-**Backoff formula** (`_remount`, monitor.py:207):
-```
-backoff = backoff_base * 2 ** (retry_count - max_retries)
-```
-`backoff_until` is reset to 0 on success or on `trigger_remount` API call.
+At the start, the first runs are 5 seconds apart. The scheduler looks for due jobs each 5 seconds.
+Jobs run in parallel. A long job delays only the jobs that [use the same files](configuration.md#jobs-that-use-the-same-files).
+After `max_retries` failures, a job waits `backoff_base * 2^(failures - max_retries)` seconds.
 
----
+## Stop
 
-## SSE event flow
+On `SIGTERM` or `SIGINT`, the daemon stops the active transfers and saves them as `interrupted`.
+At the same time, it ends the sync jobs and the mount commands that still run. A process that does not end in 5 seconds is killed.
 
-1. `Monitor._emit` (monitor.py:186) is called when status transitions to `HEALTHY` or `ERROR`.
-2. The payload dict (`event`, `mount`, `status`, `timestamp`) is passed to all registered listeners.
-3. `api._broadcast_event` (api.py:80) is the sole registered listener; it `put_nowait`s the payload into every active `asyncio.Queue` (one per connected SSE client, max 100 items each).
-4. `sse_events._generate` (api.py:209) dequeues payloads and yields two SSE frames: one named `<event_type>`, one named `mount_update_<name>`.
-5. The dashboard HTMX listener on `mount_update_<name>` triggers a fetch of `GET /fragments/mounts/{name}` and swaps the card in-place.
-6. A `: keepalive` comment is emitted every 30 s when the queue is empty.
+The daemon does not unmount. The systemd service files hold `KillMode=process`, so the mounts also stay when the service stops.
+An older service file needs [one more `install-service`](getting-started.md#service-files).
+To end a mount yourself, run `fusermount3 -u <path>` on Linux.
 
----
+When the daemon is killed, a sync process can run on for a short time. rsync ends at its next line of output.
+While the process runs, its lock in `locks/` stays, so the next daemon starts no job that uses the same files.
 
-## Config save and reload
+## Files
 
-**Save** (`AppConfig.save` (config.py:93)): serialises the in-memory `AppConfig` to TOML manually (no third-party serialiser). Writes to `.config-<random>.tmp` via `tempfile.mkstemp`, calls `os.fsync`, then `os.replace` (atomic on Linux/macOS). Keeps `.bak` of the previous file.
+The daemon keeps these files in `~/.config/sshfs-keeper/`:
 
-**Reload** (`SIGHUP` → `_do_reload` (main.py:158)): re-reads config from the same path. Merges changes into the live `AppConfig` in-place:
+| Path | Content |
+| :--- | :--- |
+| `config.toml`, `config.bak` | The configuration and its previous version. With `-c PATH`, both are in the directory of that file. |
+| `keys/` | Uploaded SSH keys. |
+| `daemon.pid` | The process ID of the daemon. |
+| `transfers.json` | The last 50 transfers. |
+| `locks/` | One file for each set of paths that a sync job has used. It holds the paths, and it stays after the run. A running sync holds a lock on its file. |
 
-- New mounts: new `MountState` appended to `monitor.states`.
-- Deleted mounts: removed from `monitor.states`.
-- Existing mounts: config updated but runtime state (`retry_count`, `backoff_until`, `mount_count`) is preserved.
-- Daemon/API/notification settings replaced wholesale.
+## Reload
 
-API write endpoints (`POST /api/mounts`, `PUT /api/settings`, etc.) mutate `_config` and call `cfg.save()` immediately. Changes survive restart without a separate reload step.
+`sshfs-keeper reload` sends `SIGHUP`, and the daemon reads the file again. The file wins over the running configuration:
 
----
+| Part of the file | Effect of a reload |
+| :--- | :--- |
+| `[[mount]]` | Applied. The daemon uses changed fields at the next mount. A deleted mount stays mounted. |
+| `[[sync]]` | Applied. A running job ends with its old fields. An added job is due at once. |
+| `[[host]]`, `[notifications]` | Applied. |
+| `[api]` | `api_key` and `allowed_hosts` are applied. `host`, `port` and the TLS files need a restart. |
+| `[daemon]` | `check_interval` and `remount_delay` are applied. `max_retries` and `backoff_base` are applied for mounts only. The log fields need a restart. |
 
-## Mount backends
+A mount or a job that was there before keeps its status, its counters and its backoff.
+When the file is missing, empty or not valid, nothing changes, and the log gives the reason.
 
-| Backend | Entry point | Key behaviour |
-|---------|-------------|---------------|
-| sshfs | `_mount_sshfs` (mount.py:201) | Runs `sshfs <remote> <local> -o <options> -o IdentityFile=… -o StrictHostKeyChecking=accept-new -o BatchMode=yes`. 30 s timeout |
-| rclone (mount) | `_mount_rclone` (mount.py:244) | Converts SSH remotes via `_ssh_remote_to_rclone` (mount.py:165). Runs `rclone mount --daemon --allow-other --vfs-cache-mode writes`. 30 s timeout |
-
-Unmount: `fusermount3 -uz` then `fusermount -uz` (Linux), or `umount -f` then `diskutil unmount force` (macOS) (`unmount`, mount.py:112).
-
-## Sync backends
-
-| Backend | Builder | Notes |
-|---------|---------|-------|
-| rsync | `_build_rsync_cmd` (sync.py:63) | Options passed verbatim. Exit 24 treated as success |
-| lsyncd | `_build_lsyncd_cmd` (sync.py:78) | Writes a temp Lua config; `--oneshot` for one-pass behaviour |
-| rclone | `_build_rclone_sync_cmd` (sync.py:137) | `rclone sync --stats-one-line --stats 0`; SSH remotes auto-converted |
-
-All sync runs have a 1-hour timeout (`SyncManager._run_job`, sync.py:289).
+After a start without a file, a reload looks for `~/.config/sshfs-keeper/config.toml`, then for `./config.toml`, and reads the first one that exists.
+It does not look at the path of `-c`. A reload never restores a [backup](configuration.md#restore-from-the-backup).
 
 ---
-[← API](api.md) · [Home](index.md)
+[← Prev](security.md) · [Home](index.md)

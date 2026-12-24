@@ -12,7 +12,7 @@ triggers:
   - sshfs api
 ---
 
-# sshfs-keeper API — Agent Quick Reference
+# sshfs-keeper API: Agent Quick Reference
 
 ## Defaults
 
@@ -118,7 +118,7 @@ curl -s -X PUT $BASE/api/mounts/OLD_NAME \
   -d '{"name":"new-name","remote":"user@host:/path","local":"/mnt/new","options":"reconnect","enabled":true,"mount_tool":"sshfs"}'
 ```
 
-All fields required in PUT body (same schema as POST).
+The PUT body needs `name` and `local`. A field that you leave out goes back to its default, so send each field that you want to keep.
 
 ---
 
@@ -168,14 +168,13 @@ curl -s -X POST $BASE/api/syncs/JOBNAME/disable
 curl -s -X DELETE $BASE/api/syncs/JOBNAME
 ```
 
-**Sync status values:** `idle` `running` `ok` `failed` `disabled`
+**Sync status values:** `idle` `running` `ok` `failed`. A disabled job keeps its last status: read `enabled`. `waiting` is true while the job waits for a job that uses the same files.
 
 ---
 
 ## Daemon settings
 
 ```bash
-# Read current settings (embedded in /api/status response under daemon key)
 # Update settings (all fields optional):
 curl -s -X PUT $BASE/api/settings \
   -H 'Content-Type: application/json' \
@@ -277,6 +276,6 @@ done
 | 404 | Mount/sync name not found |
 | 409 | Name already exists (duplicate) |
 | 400 | Invalid request (e.g. uploading a public key instead of private) |
-| 503 | `/health` — one or more mounts unhealthy |
+| 503 | `/health`: one or more mounts unhealthy |
 
 All errors return `{"detail": "message"}`.
